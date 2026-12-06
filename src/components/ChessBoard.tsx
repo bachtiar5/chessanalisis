@@ -12,6 +12,8 @@ interface ChessBoardProps {
   engineLines: EngineLine[];
   showBestArrow: boolean;
   showAltArrow: boolean;
+  threatenedSquares?: string[];
+  hintSquare?: string | null;
   interactive: boolean;
   onMove: (from: string, to: string, promotion?: string) => boolean;
 }
@@ -46,6 +48,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   engineLines,
   showBestArrow,
   showAltArrow,
+  threatenedSquares = [],
+  hintSquare = null,
   interactive,
   onMove,
 }) => {
@@ -202,6 +206,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       const isMovedDestination = lastMove?.to === sqName && slideOffset !== null;
       const isLegalTarget = legalTargets.has(sqName);
       const isKingInCheck = inCheck && piece?.type === 'k' && piece.color === turn;
+      const isThreatened = threatenedSquares.includes(sqName);
+      const isHintSquare = hintSquare === sqName;
 
       let bgColor = isLight ? 'var(--board-light)' : 'var(--board-dark)';
       if (isLast) {
@@ -257,6 +263,28 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             <div
               className="absolute inset-[6%] rounded-full pointer-events-none"
               style={{ border: '4px solid oklch(0.15 0.01 85 / 0.30)' }}
+            />
+          )}
+
+          {isThreatened && (
+            <div
+              className="absolute inset-[3%] rounded-[4px] pointer-events-none z-10"
+              style={{
+                border: '3px solid oklch(0.62 0.22 25 / 0.88)',
+                boxShadow: 'inset 0 0 10px oklch(0.62 0.22 25 / 0.35)',
+              }}
+              title="Bidak ini sedang terancam dan tidak dijaga!"
+            />
+          )}
+
+          {isHintSquare && (
+            <div
+              className="absolute inset-[3%] rounded-[4px] pointer-events-none z-10 animate-pulse"
+              style={{
+                border: '3px solid oklch(0.84 0.18 88)',
+                boxShadow: 'inset 0 0 12px oklch(0.84 0.18 88 / 0.45)',
+              }}
+              title="Petunjuk Coach: coba gerakkan bidak ini!"
             />
           )}
 

@@ -3,8 +3,10 @@ import { Chess } from 'chess.js';
 import {
   BookOpen,
   Download,
+  GraduationCap,
   Palette,
   RotateCcw,
+  Sparkles,
   Undo2,
   Volume2,
   VolumeX,
@@ -13,6 +15,7 @@ import {
 import { ChessBoard } from './components/ChessBoard';
 import { EvalBar } from './components/EvalBar';
 import { ReviewPanel, type RetryMistakeState } from './components/ReviewPanel';
+import { PracticePanel, type PracticeCoachFeedback } from './components/PracticePanel';
 import { ImportModal } from './components/ImportModal';
 import { stockfishService } from './engine/stockfishService';
 import {
@@ -23,6 +26,13 @@ import {
   reclassifyFromEvals,
 } from './services/reviewAnalyzer';
 import { detectGamePhase } from './services/chessCoach';
+import {
+  BOT_PROFILES,
+  findThreatenedSquares,
+  pickBotMove,
+  type BotEloPreset,
+} from './services/botEngine';
+import { PRACTICE_LESSONS, type PracticeLesson } from './data/practiceLessons';
 import { lookupOpening } from './data/openings';
 import { soundManager } from './utils/sounds';
 import type { ParsedGameResult } from './services/importers';
@@ -37,7 +47,15 @@ import type {
 } from './types/chess';
 
 const DEFAULT_START_FEN = new Chess().fen();
-const APP_VERSION = 'v2.1.2';
+const APP_VERSION = 'v2.2.0';
+const LESSONS_STORAGE_KEY = 'checkreview_completed_lessons_v1';
+
+const INITIAL_PRACTICE_FEEDBACK: PracticeCoachFeedback = {
+  title: 'Coach Siap Membimbing!',
+  tag: 'Mode Latihan Awam',
+  comment:
+    'Gerakkan bidakmu untuk mulai bermain. Coach akan langsung mengoreksi setiap langkah dan memberi tahu kalau ada bidakmu yang terancam!',
+};
 
 interface StoredMove {
   from: string;
@@ -64,6 +82,27 @@ function getMaterialDiff(fen: string): { whiteAdvantage: number } {
 }
 
 export function App() {
+  const [appMode, setAppMode] = useState<'analyze' | 'practice'>('analyze');
+  const [practiceSubTab, setPracticeSubTab] = useState<'bot' | 'lessons'>('bot');
+  const [botElo, setBotElo] = useState<BotEloPreset>(400);
+  const [playerColor, setPlayerColor] = useState<PieceColor>('w');
+  const [botThinking, setBotThinking] = useState(false);
+  const [coachAssist, setCoachAssist] = useState(true);
+  const [showThreats, setShowThreats] = useState(true);
+  const [hintStage, setHintStage] = useState<0 | 1 | 2>(0);
+  const [coachFeedback, setCoachFeedback] = useState<PracticeCoachFeedback>(INITIAL_PRACTICE_FEEDBACK);
+  const [activeLesson, setActiveLesson] = useState<PracticeLesson>(PRACTICE_LESSONS[0]);
+  const [completedLessons, setCompletedLessons] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(LESSONS_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [lessonStatus, setLessonStatus] = useState<'playing' | 'wrong' | 'solved'>('playing');
+  const [lessonShowHint, setLessonShowHint] = useState(false);
+
   const [startFen, setStartFen] = useState<string>(DEFAULT_START_FEN);
   const [moves, setMoves] = useState<StoredMove[]>([]);
   const [currentPly, setCurrentPly] = useState<number>(0);
@@ -132,6 +171,27 @@ export function App() {
   const gamePhase = useMemo(() => detectGamePhase(currentFen, currentPly), [currentFen, currentPly]);
   const sideToMove: PieceColor = currentFen.split(' ')[1] === 'b' ? 'b' : 'w';
 
+  const practiceGameOverText = useMemo(() => {
+    if (appMode !== 'practice' || practiceSubTab !== 'bot') return null;
+    const c = new Chess(currentFen);
+    if (!c.isGameOver()) return null;
+    if (c.isCheckmate()) {
+      const winner = c.turn() === 'w' ? 'b' : 'w';
+      return winner === playerColor
+        ? 'Skakmat! Kamu Menang! 🎉'
+        : `Skakmat! ${BOT_PROFILES[botElo].name} Menang — yuk review kesalahannya!`;
+    }
+    if (c.isStalemate()) return 'Seri (Pat / Stalemate)!';
+    return 'Permainan Berakhir Seri (Remis).';
+  }, [appMode, practiceSubTab, currentFen, playerColor, botElo]);
+
+  const practiceThreatSquares = useMemo(() => {
+    if (appMode !== 'practice' || practiceSubTab !== 'bot' || !showThreats || practiceGameOverText) {
+      return [];
+    }
+    return findThreatenedSquares(currentFen, playerColor);
+  }, [appMode, practiceSubTab, showThreats, practiceGameOverText, currentFen, playerColor]);
+
   const playSoundForPly = useCallback(
     (ply: number, targetMoves: StoredMove[], targetReviewed: ReviewedMove[]) => {
       if (!soundEnabled || ply <= 0) return;
@@ -171,7 +231,7 @@ export function App() {
 
   // Run live Stockfish 19 evaluation whenever the displayed position changes
   useEffect(() => {
-    if (isReviewing) return;
+    if (isReviewing || botThinking || (appMode === 'practice' && practiceSubTab === 'lessons')) return;
     let cancelled = false;
 
     // Instantly hydrate arrows from review cache or Stockfish cache so arrows never flicker or disappear
@@ -196,7 +256,7 @@ export function App() {
         pending.move,
         pending.evalBefore,
         ev,
-        reviewerElo
+        appMode === 'practice' ? 800 : reviewerElo
       );
       setReviewedMoves((prev) => {
         const next = prev.slice(0, pending.plyIndex);
@@ -209,6 +269,17 @@ export function App() {
         );
         return next;
       });
+      if (appMode === 'practice' && practiceSubTab === 'bot' && pending.move.color === playerColor) {
+        const isMistake = ['inaccuracy', 'mistake', 'miss', 'blunder'].includes(reviewed.category);
+        setCoachFeedback({
+          title: `${reviewed.san} — ${reviewed.category.toUpperCase()}`,
+          tag: reviewed.coachTag,
+          comment: reviewed.comment,
+          category: reviewed.category,
+          canTakeback: isMistake,
+          bestMoveSan: reviewed.bestMoveSan,
+        });
+      }
     };
 
     const startLiveSearch = () => {
@@ -270,7 +341,58 @@ export function App() {
       cancelled = true;
       window.clearTimeout(retryTimer);
     };
-  }, [currentFen, currentPly, isReviewing, reviewerElo, meta.whiteElo, meta.blackElo]);
+  }, [currentFen, currentPly, isReviewing, botThinking, appMode, practiceSubTab, playerColor, reviewerElo, meta.whiteElo, meta.blackElo]);
+
+  // Bot auto-reply effect in Practice -> Play vs Bot mode
+  useEffect(() => {
+    if (appMode !== 'practice' || practiceSubTab !== 'bot' || isReviewing) return;
+    if (currentPly !== moves.length) return;
+    const chess = new Chess(currentFen);
+    if (chess.isGameOver()) return;
+    if (chess.turn() === playerColor) return;
+
+    let cancelled = false;
+    setBotThinking(true);
+    setHintStage(0);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const uci = await pickBotMove(currentFen, botElo);
+        if (cancelled || !uci || uci.length < 4) return;
+        const c = new Chess(currentFen);
+        const res = c.move({
+          from: uci.slice(0, 2),
+          to: uci.slice(2, 4),
+          promotion: uci[4] || 'q',
+        });
+        if (!res) return;
+        const botMove: StoredMove = {
+          from: res.from,
+          to: res.to,
+          promotion: res.promotion,
+          san: res.san,
+          uci: `${res.from}${res.to}${res.promotion || ''}`,
+          color: res.color,
+          fenBefore: currentFen,
+          fenAfter: c.fen(),
+        };
+        setMoves((prev) => {
+          const updated = [...prev, botMove];
+          setCurrentPly(updated.length);
+          playSoundForPly(updated.length, updated, []);
+          return updated;
+        });
+      } finally {
+        if (!cancelled) setBotThinking(false);
+      }
+    }, 380);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      setBotThinking(false);
+    };
+  }, [appMode, practiceSubTab, currentFen, currentPly, moves.length, playerColor, botElo, isReviewing, playSoundForPly]);
 
   // Auto-play timer
   useEffect(() => {
@@ -423,11 +545,178 @@ export function App() {
     }
   };
 
+  const startNewBotGame = useCallback(
+    (targetElo: BotEloPreset = botElo, targetColor: PieceColor = playerColor) => {
+      reviewAbortRef.current?.abort();
+      stockfishService.stop();
+      setIsReviewing(false);
+      setIsAutoPlaying(false);
+      setRetryState(null);
+      setBotThinking(false);
+      setHintStage(0);
+      setStartFen(DEFAULT_START_FEN);
+      setMoves([]);
+      setCurrentPly(0);
+      setReviewedMoves([]);
+      setReviewSummary(null);
+      reviewEvalsRef.current = [];
+      setOrientation(targetColor);
+      const botProfile = BOT_PROFILES[targetElo];
+      setMeta({
+        whiteName: targetColor === 'w' ? 'Kamu' : `Bot ${botProfile.name}`,
+        whiteElo: targetColor === 'w' ? undefined : String(targetElo),
+        blackName: targetColor === 'b' ? 'Kamu' : `Bot ${botProfile.name}`,
+        blackElo: targetColor === 'b' ? undefined : String(targetElo),
+        result: '*',
+        source: 'manual',
+      });
+      setCoachFeedback({
+        title: `Lawan ${botProfile.name} (${botProfile.title})`,
+        tag: 'Siap Bertanding',
+        comment:
+          targetColor === 'w'
+            ? 'Giliran kamu duluan! Coba buka dengan pion tengah (e4 atau d4) untuk menguasai pusat.'
+            : 'Kamu main Hitam — tunggu langkah pembuka dari bot, lalu kembangkan bidakmu.',
+      });
+    },
+    [botElo, playerColor]
+  );
+
+  const loadPracticeLesson = useCallback((lesson: PracticeLesson) => {
+    reviewAbortRef.current?.abort();
+    stockfishService.stop();
+    setIsReviewing(false);
+    setIsAutoPlaying(false);
+    setRetryState(null);
+    setBotThinking(false);
+    setHintStage(0);
+    setActiveLesson(lesson);
+    setLessonStatus('playing');
+    setLessonShowHint(false);
+    setStartFen(lesson.fen);
+    setMoves([]);
+    setCurrentPly(0);
+    setReviewedMoves([]);
+    setReviewSummary(null);
+    reviewEvalsRef.current = [];
+    setOrientation(lesson.orientation);
+    setMeta({
+      whiteName: 'Kamu (Latihan)',
+      blackName: `Misi #${lesson.order}: ${lesson.title}`,
+      result: '*',
+      source: 'fen',
+    });
+  }, []);
+
+  const handleSwitchAppMode = (mode: 'analyze' | 'practice') => {
+    if (mode === appMode) return;
+    setAppMode(mode);
+    if (mode === 'practice') {
+      if (practiceSubTab === 'bot') {
+        startNewBotGame(botElo, playerColor);
+      } else {
+        loadPracticeLesson(activeLesson);
+      }
+    }
+  };
+
+  const handleSwitchPracticeSubTab = (sub: 'bot' | 'lessons') => {
+    setPracticeSubTab(sub);
+    if (sub === 'bot') {
+      startNewBotGame(botElo, playerColor);
+    } else {
+      loadPracticeLesson(activeLesson);
+    }
+  };
+
+  const handleBotTakeback = () => {
+    if (moves.length === 0 || botThinking) return;
+    // Undo back to the player's previous turn (undo bot reply + player move if needed)
+    let targetLen = moves.length - 1;
+    if (targetLen > 0 && moves[targetLen].color !== playerColor) {
+      targetLen -= 1;
+    }
+    const truncated = moves.slice(0, targetLen);
+    setMoves(truncated);
+    setCurrentPly(truncated.length);
+    setReviewedMoves((prev) => prev.slice(0, truncated.length));
+    setHintStage(0);
+    setCoachFeedback({
+      title: 'Langkah Ditarik — Coba Lagi!',
+      tag: 'Mode Latihan',
+      comment: 'Bagus! Sekarang coba cari langkah yang lebih aman atau klik "Petunjuk Bidak" kalau bingung.',
+    });
+  };
+
+  const handleRequestHint = () => {
+    const best = activeEngineLines[0];
+    if (!best) return;
+    if (hintStage === 0) {
+      setHintStage(1);
+      const fromSq = best.bestMoveUci.slice(0, 2);
+      setCoachFeedback({
+        title: `Petunjuk: Cek bidak di ${fromSq}`,
+        tag: 'Hint Tahap 1',
+        comment: `Coach menyorot kotak emas di ${fromSq}. Coba pikirkan ke mana bidak itu paling efektif bergerak! Klik lagi untuk lihat panah penuh.`,
+      });
+    } else {
+      setHintStage(2);
+      setCoachFeedback({
+        title: `Saran Terbaik: ${best.bestMoveSan}`,
+        tag: 'Hint Tahap 2',
+        comment: `Panah hijau menunjukkan langkah terbaik ${best.bestMoveSan}. Coba jalankan langkah itu di papan!`,
+      });
+    }
+  };
+
   const handleManualMove = (from: string, to: string, promotion?: string): boolean => {
     const chess = new Chess(currentFen);
     try {
       const res = chess.move({ from, to, promotion: promotion || 'q' });
       if (!res) return false;
+
+      // Interactive Beginner Lesson Mode
+      if (appMode === 'practice' && practiceSubTab === 'lessons') {
+        if (lessonStatus === 'solved') return false;
+        const playedUci = `${res.from}${res.to}${res.promotion || ''}`;
+        const isAccepted = activeLesson.acceptedUcis.includes(playedUci);
+        if (isAccepted) {
+          soundManager.playBrilliant();
+          const newEntry: StoredMove = {
+            from: res.from,
+            to: res.to,
+            promotion: res.promotion,
+            san: res.san,
+            uci: playedUci,
+            color: res.color,
+            fenBefore: currentFen,
+            fenAfter: chess.fen(),
+          };
+          setMoves([newEntry]);
+          setCurrentPly(1);
+          setLessonStatus('solved');
+          setLessonShowHint(false);
+          setCompletedLessons((prev) => {
+            if (prev.includes(activeLesson.id)) return prev;
+            const next = [...prev, activeLesson.id];
+            try {
+              localStorage.setItem(LESSONS_STORAGE_KEY, JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+          return true;
+        } else {
+          soundManager.playBlunder();
+          setLessonStatus('wrong');
+          return false;
+        }
+      }
+
+      // In Practice vs Bot mode, only allow user to move their own color
+      if (appMode === 'practice' && practiceSubTab === 'bot') {
+        if (botThinking || res.color !== playerColor) return false;
+        setHintStage(0);
+      }
 
       // Retry Mistake Trainer mode: grade move without mutating game history
       if (retryState && retryState.status !== 'solved') {
@@ -628,6 +917,35 @@ export function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Primary App Mode Switcher: Analisis vs Latihan & Bot */}
+            <div
+              className="flex rounded-[8px] p-0.5 border border-[var(--border-subtle)] text-xs"
+              style={{ backgroundColor: 'var(--bg-canvas)' }}
+            >
+              <button
+                onClick={() => handleSwitchAppMode('analyze')}
+                className={`px-3 py-1 rounded-[6px] font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  appMode === 'analyze'
+                    ? 'bg-[var(--accent-green)] text-[var(--accent-green-ink)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Analisis
+              </button>
+              <button
+                onClick={() => handleSwitchAppMode('practice')}
+                className={`px-3 py-1 rounded-[6px] font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  appMode === 'practice'
+                    ? 'bg-[var(--accent-green)] text-[var(--accent-green-ink)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <GraduationCap className="w-3.5 h-3.5" />
+                Latihan &amp; Bot
+              </button>
+            </div>
+
             {/* Sound Toggle */}
             <button
               onClick={() => setSoundEnabled((s) => !s)}
@@ -708,7 +1026,7 @@ export function App() {
                 <span className="text-[var(--text-secondary)] hidden sm:inline">
                   {sideToMove === 'w' ? 'Putih' : 'Hitam'}
                 </span>
-                {activeEngineLines[0] && !retryState ? (
+                {activeEngineLines[0] && !retryState && (appMode === 'analyze' || hintStage === 2) ? (
                   <button
                     onClick={() => handlePlayEngineMove(activeEngineLines[0].bestMoveUci)}
                     className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] text-[var(--accent-green)] font-bold cursor-pointer whitespace-nowrap"
@@ -718,7 +1036,7 @@ export function App() {
                   </button>
                 ) : (
                   <span className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-muted)] whitespace-nowrap">
-                    {retryState ? 'Mode Latihan' : 'Menghitung...'}
+                    {retryState || appMode === 'practice' ? 'Mode Latihan' : 'Menghitung...'}
                   </span>
                 )}
               </div>
@@ -764,11 +1082,31 @@ export function App() {
                   fen={currentFen}
                   orientation={orientation}
                   lastMove={lastMove}
-                  lastMoveCategory={retryState ? undefined : currentReviewMove?.category}
+                  lastMoveCategory={
+                    retryState || (appMode === 'practice' && practiceSubTab === 'lessons')
+                      ? undefined
+                      : currentReviewMove?.category
+                  }
                   engineLines={activeEngineLines}
-                  showBestArrow={showBestArrow && (!retryState || retryState.status === 'solved')}
-                  showAltArrow={showAltArrow && !retryState}
-                  interactive={!isReviewing}
+                  showBestArrow={
+                    appMode === 'practice'
+                      ? practiceSubTab === 'bot' && hintStage === 2
+                      : showBestArrow && (!retryState || retryState.status === 'solved')
+                  }
+                  showAltArrow={appMode === 'analyze' && showAltArrow && !retryState}
+                  threatenedSquares={practiceThreatSquares}
+                  hintSquare={
+                    appMode === 'practice'
+                      ? practiceSubTab === 'lessons'
+                        ? lessonShowHint && lessonStatus !== 'solved'
+                          ? activeLesson.hintPieceSquare
+                          : null
+                        : hintStage === 1 && activeEngineLines[0]
+                        ? activeEngineLines[0].bestMoveUci.slice(0, 2)
+                        : null
+                      : null
+                  }
+                  interactive={!isReviewing && !botThinking}
                   onMove={handleManualMove}
                 />
               </div>
@@ -861,51 +1199,100 @@ export function App() {
           </div>
         </section>
 
-        {/* Right: Review & Analysis Sidebar */}
-        <ReviewPanel
-          meta={meta}
-          currentFen={currentFen}
-          moves={moves}
-          reviewedMoves={reviewedMoves}
-          summary={reviewSummary}
-          currentPly={currentPly}
-          liveEval={liveEval}
-          isReviewing={isReviewing}
-          reviewProgress={reviewProgress}
-          reviewDepth={reviewDepth}
-          reviewerElo={reviewerElo}
-          isAutoPlaying={isAutoPlaying}
-          retryState={retryState}
-          onReviewDepthChange={setReviewDepth}
-          onReviewerEloChange={handleReviewerEloChange}
-          onStartReview={() =>
-            runFullReview(startFen, moves, reviewDepth, {
-              whiteElo: meta.whiteElo,
-              blackElo: meta.blackElo,
-            })
-          }
-          onStopReview={handleStopReview}
-          onSelectPly={selectPlyWithSound}
-          onToggleAutoPlay={() => setIsAutoPlaying((a) => !a)}
-          onFlipBoard={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
-          onPlayEngineMove={handlePlayEngineMove}
-          onStartRetry={(mv) => {
-            setIsAutoPlaying(false);
-            setRetryState({ ply: mv.ply, move: mv, status: 'asking' });
-            setCurrentPly(Math.max(0, mv.ply - 1));
-          }}
-          onCancelRetry={() => {
-            if (retryState) setCurrentPly(retryState.ply);
-            setRetryState(null);
-          }}
-          onRevealRetrySolution={() => {
-            if (retryState) {
-              setRetryState({ ...retryState, status: 'solved' });
+        {/* Right: Review Sidebar OR Practice & Bot Sidebar */}
+        {appMode === 'practice' ? (
+          <PracticePanel
+            subTab={practiceSubTab}
+            onSubTabChange={handleSwitchPracticeSubTab}
+            botElo={botElo}
+            playerColor={playerColor}
+            botThinking={botThinking}
+            gameOverText={practiceGameOverText}
+            coachAssist={coachAssist}
+            showThreats={showThreats}
+            threatCount={practiceThreatSquares.length}
+            hintStage={hintStage}
+            coachFeedback={coachFeedback}
+            moveCount={moves.length}
+            onBotEloChange={(elo) => {
+              setBotElo(elo);
+              startNewBotGame(elo, playerColor);
+            }}
+            onPlayerColorChange={(c) => {
+              setPlayerColor(c);
+              startNewBotGame(botElo, c);
+            }}
+            onStartNewBotGame={() => startNewBotGame(botElo, playerColor)}
+            onToggleCoachAssist={() => setCoachAssist((v) => !v)}
+            onToggleShowThreats={() => setShowThreats((v) => !v)}
+            onRequestHint={handleRequestHint}
+            onTakeback={handleBotTakeback}
+            onReviewBotGame={() => {
+              setAppMode('analyze');
+              runFullReview(startFen, moves, reviewDepth, {
+                whiteElo: meta.whiteElo,
+                blackElo: meta.blackElo,
+              });
+            }}
+            activeLesson={activeLesson}
+            completedLessons={completedLessons}
+            lessonStatus={lessonStatus}
+            lessonShowHint={lessonShowHint}
+            onSelectLesson={loadPracticeLesson}
+            onToggleLessonHint={() => setLessonShowHint((v) => !v)}
+            onResetLesson={() => loadPracticeLesson(activeLesson)}
+            onNextLesson={() => {
+              const idx = PRACTICE_LESSONS.findIndex((l) => l.id === activeLesson.id);
+              const next = PRACTICE_LESSONS[(idx + 1) % PRACTICE_LESSONS.length];
+              loadPracticeLesson(next);
+            }}
+          />
+        ) : (
+          <ReviewPanel
+            meta={meta}
+            currentFen={currentFen}
+            moves={moves}
+            reviewedMoves={reviewedMoves}
+            summary={reviewSummary}
+            currentPly={currentPly}
+            liveEval={liveEval}
+            isReviewing={isReviewing}
+            reviewProgress={reviewProgress}
+            reviewDepth={reviewDepth}
+            reviewerElo={reviewerElo}
+            isAutoPlaying={isAutoPlaying}
+            retryState={retryState}
+            onReviewDepthChange={setReviewDepth}
+            onReviewerEloChange={handleReviewerEloChange}
+            onStartReview={() =>
+              runFullReview(startFen, moves, reviewDepth, {
+                whiteElo: meta.whiteElo,
+                blackElo: meta.blackElo,
+              })
             }
-          }}
-          onCopyPgn={handleCopyPgn}
-          onCopyFen={handleCopyFen}
-        />
+            onStopReview={handleStopReview}
+            onSelectPly={selectPlyWithSound}
+            onToggleAutoPlay={() => setIsAutoPlaying((a) => !a)}
+            onFlipBoard={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+            onPlayEngineMove={handlePlayEngineMove}
+            onStartRetry={(mv) => {
+              setIsAutoPlaying(false);
+              setRetryState({ ply: mv.ply, move: mv, status: 'asking' });
+              setCurrentPly(Math.max(0, mv.ply - 1));
+            }}
+            onCancelRetry={() => {
+              if (retryState) setCurrentPly(retryState.ply);
+              setRetryState(null);
+            }}
+            onRevealRetrySolution={() => {
+              if (retryState) {
+                setRetryState({ ...retryState, status: 'solved' });
+              }
+            }}
+            onCopyPgn={handleCopyPgn}
+            onCopyFen={handleCopyFen}
+          />
+        )}
       </main>
 
       <ImportModal
