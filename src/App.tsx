@@ -37,7 +37,7 @@ import type {
 } from './types/chess';
 
 const DEFAULT_START_FEN = new Chess().fen();
-const APP_VERSION = 'v2.1.1';
+const APP_VERSION = 'v2.1.2';
 
 interface StoredMove {
   from: string;

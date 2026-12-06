@@ -529,7 +529,8 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                   {summary && reviewedMoves.length > 0 ? `${summary.whiteAccuracy.toFixed(1)}%` : '—'}
                 </div>
                 <div className="mt-1.5 text-[11px] text-[var(--text-muted)] font-mono-chess">
-                  Est. Elo: <strong className="text-[var(--text-secondary)]">{summary?.whiteEstElo || '—'}</strong>
+                  {meta.whiteElo ? `${meta.whiteElo} → ` : 'Est. '}
+                  <strong className="text-[var(--text-secondary)]">{summary?.whiteEstElo || '—'}</strong>
                   {summary && reviewedMoves.length > 0 ? ` • ACPL ${summary.whiteAcpl}` : ''}
                 </div>
               </div>
@@ -545,7 +546,8 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                   {summary && reviewedMoves.length > 0 ? `${summary.blackAccuracy.toFixed(1)}%` : '—'}
                 </div>
                 <div className="mt-1.5 text-[11px] text-[var(--text-muted)] font-mono-chess">
-                  Est. Elo: <strong className="text-[var(--text-secondary)]">{summary?.blackEstElo || '—'}</strong>
+                  {meta.blackElo ? `${meta.blackElo} → ` : 'Est. '}
+                  <strong className="text-[var(--text-secondary)]">{summary?.blackEstElo || '—'}</strong>
                   {summary && reviewedMoves.length > 0 ? ` • ACPL ${summary.blackAcpl}` : ''}
                 </div>
               </div>

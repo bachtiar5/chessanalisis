@@ -95,9 +95,10 @@ function parseNumericElo(raw?: string | number): number | null {
   return Number.isFinite(n) && n >= 200 && n <= 3500 ? n : null;
 }
 
-// Expected accuracy for a given Elo (empirical Lichess/Chess.com curve)
+// Expected accuracy for a given Chess.com Elo (calibrated to Chess.com Game Review empirical averages)
+// e.g. 600 Elo ~ 67%, 900 Elo ~ 74%, 1200 Elo ~ 79%, 1600 Elo ~ 84%, 2000 Elo ~ 89%, 2500 Elo ~ 94%
 function expectedAccuracyForElo(elo: number): number {
-  return 44 + 52 / (1 + Math.exp(-(elo - 1280) / 470));
+  return 54 + 44 / (1 + Math.exp(-(elo - 1020) / 680));
 }
 
 function estimatePerformanceElo(params: {
@@ -115,24 +116,23 @@ function estimatePerformanceElo(params: {
   if (anchorElo !== null) {
     // Chess.com-style rating-anchored game performance
     const expAcc = expectedAccuracyForElo(anchorElo);
-    const accDelta = (accuracy - expAcc) * 24;
-    const cplRef = Math.max(10, 120 - (anchorElo - 500) * 0.045);
-    const cplDelta = Math.max(-220, Math.min(220, (cplRef - acpl) * 3.2));
-    const tacticalAdj = brilliants * 45 - blunders * 40 - mistakes * 12;
+    const accDelta = (accuracy - expAcc) * 28;
+    const cplRef = Math.max(12, 135 - (anchorElo - 500) * 0.052);
+    const cplDelta = Math.max(-240, Math.min(260, (cplRef - acpl) * 2.8));
+    const tacticalAdj = brilliants * 50 - blunders * 45 - mistakes * 18;
 
-    const raw = anchorElo + (accDelta * 0.65 + cplDelta * 0.35 + tacticalAdj) * (0.45 + 0.55 * confidence);
-    const clamped = Math.max(300, Math.min(3100, raw));
+    const raw = anchorElo + (accDelta * 0.65 + cplDelta * 0.35 + tacticalAdj) * (0.5 + 0.5 * confidence);
+    const clamped = Math.max(250, Math.min(3100, raw));
     return Math.round(clamped / 50) * 50;
   }
 
   // Unrated statistical regression combining Volatility-Weighted Accuracy + ACPL
-  const accCurve = 350 + Math.pow(Math.max(0, Math.min(100, accuracy)) / 100, 1.85) * 2450;
-  const cplCurve = Math.max(400, Math.min(2850, 2950 - Math.log(Math.max(5, acpl) + 4) * 560));
-  const blended = accCurve * 0.58 + cplCurve * 0.42 + brilliants * 45 - blunders * 55 - mistakes * 15;
+  const accCurve = 300 + Math.pow(Math.max(0, Math.min(100, accuracy)) / 100, 2.05) * 2500;
+  const cplCurve = Math.max(350, Math.min(2850, 2900 - Math.log(Math.max(5, acpl) + 4) * 560));
+  const blended = accCurve * 0.58 + cplCurve * 0.42 + brilliants * 50 - blunders * 60 - mistakes * 20;
 
-  // Damp very short games toward 1400 so 5-move games don't jump to 2800
-  const damped = 1400 * (1 - confidence) + blended * confidence;
-  return Math.max(300, Math.min(2950, Math.round(damped / 50) * 50));
+  const damped = 1200 * (1 - confidence) + blended * confidence;
+  return Math.max(250, Math.min(2950, Math.round(damped / 50) * 50));
 }
 
 function buildCoachComment(
@@ -226,7 +226,8 @@ export function classifySingleMove(
       ? Math.max(0, isWhite ? topLine.cp - secondLine.cp : secondLine.cp - topLine.cp)
       : 0;
 
-  // Tactical sacrifice: moving a piece >= minor onto an opponent-attacked square with material risk >= 150cp
+  // Tactical sacrifice: moving a minor+ piece onto an opponent-attacked square with net material risk >= 150cp
+  // OR leaving a minor+ piece en prise while maintaining a winning/equal tactical position
   const oppColor = isWhite ? 'b' : 'w';
   const pieceOnFrom = chessBefore.get(mv.from as Parameters<Chess['get']>[0]);
   const targetPiece = chessBefore.get(mv.to as Parameters<Chess['get']>[0]);
@@ -236,34 +237,58 @@ export function classifySingleMove(
     mv.to as Parameters<Chess['isAttacked']>[0],
     oppColor
   );
+  const isSimpleRecapture = Boolean(targetPiece) && capturedVal >= movedVal - 50;
+
+  let leftPieceEnPrise = false;
+  if (!isSimpleRecapture && playerCpBefore < 500) {
+    const boardAfter = chessAfter.board();
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const sqP = boardAfter[r][c];
+        if (!sqP || sqP.color !== mv.color || sqP.type === 'p' || sqP.type === 'k') continue;
+        const sqName = `${'abcdefgh'[c]}${8 - r}` as Parameters<Chess['isAttacked']>[0];
+        if (chessAfter.isAttacked(sqName, oppColor) && !chessAfter.isAttacked(sqName, mv.color)) {
+          leftPieceEnPrise = true;
+          break;
+        }
+      }
+      if (leftPieceEnPrise) break;
+    }
+  }
+
   const isMaterialSacrifice =
     !mv.san.includes('#') &&
-    playerCpBefore < 600 &&
-    isAttackedByOpp &&
-    movedVal >= 320 &&
-    movedVal >= capturedVal + 150;
+    playerCpBefore < 550 &&
+    ((isAttackedByOpp && movedVal >= 320 && movedVal >= capturedVal + 150) || leftPieceEnPrise);
 
   const tol = REVIEWER_PROFILES[reviewerElo]?.tolerance ?? 1.0;
 
+  // Chess.com-aligned Expected-Points / Win% thresholds
   let category: MoveCategoryKey = 'good';
   if (isBookMove) {
     category = 'book';
-  } else if (rankIndex === 0 || winPctLoss <= 0.7 * tol) {
-    if (isMaterialSacrifice && winPctLoss <= 1.8 * tol && playerWinAfter >= 58 && gap12 >= 75) {
+  } else if (rankIndex === 0 || winPctLoss <= 0.6 * tol) {
+    if (isMaterialSacrifice && winPctLoss <= 2.2 * tol && playerWinAfter >= 48 && gap12 >= 55) {
       category = 'brilliant';
-    } else if (gap12 >= 145 && legalCount > 3 && playerWinAfter >= 55) {
+    } else if (
+      !isSimpleRecapture &&
+      playerCpBefore < 480 &&
+      gap12 >= 210 &&
+      legalCount > 4 &&
+      playerWinAfter >= 52
+    ) {
       category = 'great';
     } else {
       category = 'best';
     }
-  } else if (winPctLoss <= 2.5 * tol) {
+  } else if (winPctLoss <= 2.2 * tol) {
     category = 'excellent';
-  } else if (winPctLoss <= 5.5 * tol) {
+  } else if (winPctLoss <= 5.0 * tol) {
     category = 'good';
-  } else if (winPctLoss <= 10.5 * tol) {
+  } else if (winPctLoss <= 8.5 * tol) {
     category = 'inaccuracy';
-  } else if (winPctLoss <= 19.5 * tol) {
-    if (playerWinBefore >= 70 && gap12 >= 170) {
+  } else if (winPctLoss <= 17.5 * tol) {
+    if (playerWinBefore >= 68 && gap12 >= 180) {
       category = 'miss';
     } else {
       category = 'mistake';
