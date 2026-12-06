@@ -175,8 +175,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
     return (
       <line
-        key={`${markerId}-${uci}-${orientation}`}
-        className="arrow-draw"
+        key={`${markerId}-${orientation}`}
         x1={startX}
         y1={startY}
         x2={endX}
@@ -288,7 +287,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
           {badgeCat && (
             <div
               key={`badge-${sqName}-${lastMove?.ply ?? 0}-${badgeCat.key}`}
-              className={`move-badge-pop absolute -top-1.5 -right-1.5 w-6 h-6 sm:w-7 sm:h-7 rounded-full flex items-center justify-center z-20 pointer-events-none ${
+              className={`move-badge-pop absolute -top-1.5 -right-1.5 w-6 h-6 sm:w-7 sm:h-7 rounded-full flex items-center justify-center z-30 pointer-events-none ${
                 isCriticalBadge ? 'badge-ring-pulse' : ''
               }`}
               style={{
@@ -318,7 +317,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         {/* SVG Engine Arrows Overlay */}
         <svg
           viewBox="0 0 800 800"
-          className="absolute inset-0 w-full h-full pointer-events-none z-10"
+          className="absolute inset-0 w-full h-full pointer-events-none z-20"
         >
           <defs>
             <marker

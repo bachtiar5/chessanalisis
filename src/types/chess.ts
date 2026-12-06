@@ -2,6 +2,8 @@ export type PieceColor = 'w' | 'b';
 
 export type BoardThemeId = 'classic' | 'wood' | 'slate' | 'walnut';
 
+export type ReviewerEloLevel = 800 | 1200 | 1600 | 2000 | 2500 | 3200;
+
 export type MoveCategoryKey =
   | 'brilliant'
   | 'great'
@@ -61,7 +63,9 @@ export interface ReviewedMove {
   rankIndex: number; // 0 = top engine move
   openingEco?: string;
   openingName?: string;
+  coachTag: string;
   comment: string;
+  bestPvSan: string[];
   isForcedOrBook: boolean;
   complexityWeight: number;
 }

@@ -2,11 +2,13 @@ import { Chess } from 'chess.js';
 import { stockfishService } from '../engine/stockfishService';
 import { ensureEcoBookLoaded, isKnownEcoPosition, lookupOpening } from '../data/openings';
 import { CATEGORY_ORDER } from '../data/categories';
+import { buildRichCoachInsight, REVIEWER_PROFILES } from './chessCoach';
 import type {
   GameReviewSummary,
   MoveCategoryKey,
   PositionEval,
   ReviewedMove,
+  ReviewerEloLevel,
 } from '../types/chess';
 
 const PIECE_VAL: Record<string, number> = {
@@ -180,7 +182,8 @@ export function classifySingleMove(
     fenAfter: string;
   },
   evBefore: PositionEval,
-  evAfter: PositionEval
+  evAfter: PositionEval,
+  reviewerElo: ReviewerEloLevel = 1600
 ): ReviewedMove {
   const isWhite = mv.color === 'w';
   const winBeforeWhite = cpToWhiteWinPct(evBefore.cp, evBefore.mate);
@@ -240,24 +243,26 @@ export function classifySingleMove(
     movedVal >= 320 &&
     movedVal >= capturedVal + 150;
 
+  const tol = REVIEWER_PROFILES[reviewerElo]?.tolerance ?? 1.0;
+
   let category: MoveCategoryKey = 'good';
   if (isBookMove) {
     category = 'book';
-  } else if (rankIndex === 0 || winPctLoss <= 0.7) {
-    if (isMaterialSacrifice && winPctLoss <= 1.8 && playerWinAfter >= 58 && gap12 >= 75) {
+  } else if (rankIndex === 0 || winPctLoss <= 0.7 * tol) {
+    if (isMaterialSacrifice && winPctLoss <= 1.8 * tol && playerWinAfter >= 58 && gap12 >= 75) {
       category = 'brilliant';
     } else if (gap12 >= 145 && legalCount > 3 && playerWinAfter >= 55) {
       category = 'great';
     } else {
       category = 'best';
     }
-  } else if (winPctLoss <= 2.5) {
+  } else if (winPctLoss <= 2.5 * tol) {
     category = 'excellent';
-  } else if (winPctLoss <= 5.5) {
+  } else if (winPctLoss <= 5.5 * tol) {
     category = 'good';
-  } else if (winPctLoss <= 10.5) {
+  } else if (winPctLoss <= 10.5 * tol) {
     category = 'inaccuracy';
-  } else if (winPctLoss <= 19.5) {
+  } else if (winPctLoss <= 19.5 * tol) {
     if (playerWinBefore >= 70 && gap12 >= 170) {
       category = 'miss';
     } else {
@@ -276,14 +281,25 @@ export function classifySingleMove(
     : 1.0;
 
   const evalAfterStr = formatEval(evAfter.cp, evAfter.mate);
-  const comment = buildCoachComment(
+  const bestPvSan = topLine?.pvSan ?? [];
+  const insight = buildRichCoachInsight({
+    fenBefore: mv.fenBefore,
+    fenAfter: mv.fenAfter,
+    from: mv.from,
+    to: mv.to,
+    san: mv.san,
+    color: mv.color,
+    plyIndex,
     category,
-    mv.san,
-    bestMoveSan,
+    bestSan: bestMoveSan,
+    bestPvSan,
     openingName,
-    winPctLoss,
-    evalAfterStr
-  );
+    openingEco,
+    winLoss: winPctLoss,
+    evalAfterStr,
+    mateAfter: evAfter.mate,
+    reviewerElo,
+  });
 
   return {
     ply: plyIndex + 1,
@@ -309,7 +325,9 @@ export function classifySingleMove(
     rankIndex,
     openingEco,
     openingName,
-    comment,
+    coachTag: insight.tag,
+    comment: insight.comment,
+    bestPvSan,
     isForcedOrBook,
     complexityWeight,
   };
@@ -329,6 +347,7 @@ export async function analyzeFullGame(
   }>,
   options: {
     depth?: number;
+    reviewerElo?: ReviewerEloLevel;
     whiteElo?: string;
     blackElo?: string;
     onProgress?: (
@@ -343,6 +362,7 @@ export async function analyzeFullGame(
   await ensureEcoBookLoaded();
 
   const depth = options.depth ?? 14;
+  const reviewerElo = options.reviewerElo ?? 1600;
   const totalPositions = moves.length + 1;
   const evalsByPly: PositionEval[] = [];
   const reviewedMoves: ReviewedMove[] = [];
@@ -364,7 +384,7 @@ export async function analyzeFullGame(
     evalsByPly.push(ev);
 
     if (i > 0) {
-      const reviewed = classifySingleMove(i - 1, moves[i - 1], evalsByPly[i - 1], ev);
+      const reviewed = classifySingleMove(i - 1, moves[i - 1], evalsByPly[i - 1], ev, reviewerElo);
       if (reviewed.openingName) {
         lastOpeningName = reviewed.openingName;
         if (reviewed.openingEco) lastOpeningEco = reviewed.openingEco;
@@ -385,6 +405,43 @@ export async function analyzeFullGame(
     reviewedMoves,
     summary: buildReviewSummary(reviewedMoves, lastOpeningName, lastOpeningEco, eloContext),
     evalsByPly,
+  };
+}
+
+export function reclassifyFromEvals(
+  moves: Array<{
+    from: string;
+    to: string;
+    promotion?: string;
+    san: string;
+    uci: string;
+    color: 'w' | 'b';
+    fenBefore: string;
+    fenAfter: string;
+  }>,
+  evalsByPly: PositionEval[],
+  reviewerElo: ReviewerEloLevel,
+  eloContext?: { whiteElo?: string; blackElo?: string }
+): { reviewedMoves: ReviewedMove[]; summary: GameReviewSummary } {
+  const reviewedMoves: ReviewedMove[] = [];
+  let lastOpeningName = '';
+  let lastOpeningEco = '';
+
+  for (let i = 0; i < moves.length; i++) {
+    const evBefore = evalsByPly[i];
+    const evAfter = evalsByPly[i + 1];
+    if (!evBefore || !evAfter) break;
+    const reviewed = classifySingleMove(i, moves[i], evBefore, evAfter, reviewerElo);
+    if (reviewed.openingName) {
+      lastOpeningName = reviewed.openingName;
+      if (reviewed.openingEco) lastOpeningEco = reviewed.openingEco;
+    }
+    reviewedMoves.push(reviewed);
+  }
+
+  return {
+    reviewedMoves,
+    summary: buildReviewSummary(reviewedMoves, lastOpeningName, lastOpeningEco, eloContext),
   };
 }
 

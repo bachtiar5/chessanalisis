@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import {
+  BookOpen,
   Download,
   Palette,
   RotateCcw,
@@ -14,7 +15,15 @@ import { EvalBar } from './components/EvalBar';
 import { ReviewPanel, type RetryMistakeState } from './components/ReviewPanel';
 import { ImportModal } from './components/ImportModal';
 import { stockfishService } from './engine/stockfishService';
-import { analyzeFullGame, buildReviewSummary, classifySingleMove } from './services/reviewAnalyzer';
+import {
+  analyzeFullGame,
+  buildReviewSummary,
+  classifySingleMove,
+  formatEval,
+  reclassifyFromEvals,
+} from './services/reviewAnalyzer';
+import { detectGamePhase } from './services/chessCoach';
+import { lookupOpening } from './data/openings';
 import { soundManager } from './utils/sounds';
 import type { ParsedGameResult } from './services/importers';
 import type {
@@ -24,6 +33,7 @@ import type {
   PieceColor,
   PositionEval,
   ReviewedMove,
+  ReviewerEloLevel,
 } from './types/chess';
 
 const DEFAULT_START_FEN = new Chess().fen();
@@ -77,10 +87,12 @@ export function App() {
   const [isReviewing, setIsReviewing] = useState(false);
   const [reviewProgress, setReviewProgress] = useState({ current: 0, total: 0 });
   const [reviewDepth, setReviewDepth] = useState<number>(14);
+  const [reviewerElo, setReviewerElo] = useState<ReviewerEloLevel>(1600);
   const [isAutoPlaying, setIsAutoPlaying] = useState(false);
   const [retryState, setRetryState] = useState<RetryMistakeState | null>(null);
 
   const reviewAbortRef = useRef<AbortController | null>(null);
+  const reviewEvalsRef = useRef<PositionEval[]>([]);
   const pendingClassifyRef = useRef<{
     plyIndex: number;
     move: StoredMove;
@@ -100,6 +112,24 @@ export function App() {
 
   const currentReviewMove = currentPly > 0 ? reviewedMoves[currentPly - 1] ?? null : null;
   const material = useMemo(() => getMaterialDiff(currentFen), [currentFen]);
+
+  // Live opening detection (scans backward from currentPly so opening stays visible even after leaving book)
+  const currentOpening = useMemo(() => {
+    const direct = lookupOpening(currentFen);
+    if (direct && direct.name !== 'Starting Position') return direct;
+    for (let i = Math.min(currentPly, moves.length) - 1; i >= 0; i--) {
+      const found = lookupOpening(moves[i].fenAfter);
+      if (found && found.name !== 'Starting Position') return found;
+    }
+    if (reviewSummary?.openingName && reviewSummary.openingName !== 'Standard Game') {
+      return { eco: reviewSummary.openingEco || '', name: reviewSummary.openingName };
+    }
+    if (meta.opening) return { eco: '', name: meta.opening };
+    return null;
+  }, [currentFen, currentPly, moves, reviewSummary, meta.opening]);
+
+  const gamePhase = useMemo(() => detectGamePhase(currentFen, currentPly), [currentFen, currentPly]);
+  const sideToMove: PieceColor = currentFen.split(' ')[1] === 'b' ? 'b' : 'w';
 
   const playSoundForPly = useCallback(
     (ply: number, targetMoves: StoredMove[], targetReviewed: ReviewedMove[]) => {
@@ -142,14 +172,31 @@ export function App() {
   useEffect(() => {
     if (isReviewing) return;
     let cancelled = false;
-    setLiveEval(null);
+
+    // Instantly hydrate arrows from review cache or Stockfish cache so arrows never flicker or disappear
+    const cachedEval =
+      (reviewEvalsRef.current[currentPly]?.fen === currentFen
+        ? reviewEvalsRef.current[currentPly]
+        : null) || stockfishService.getCachedAny(currentFen);
+
+    if (cachedEval) {
+      setLiveEval(cachedEval);
+    } else {
+      setLiveEval(null);
+    }
 
     const tryLiveClassify = (ev: PositionEval) => {
       const pending = pendingClassifyRef.current;
       if (!pending || pending.move.fenAfter !== ev.fen) return;
       if (ev.depth < 8 && ev.source !== 'cloud' && ev.lines.length > 0) return;
 
-      const reviewed = classifySingleMove(pending.plyIndex, pending.move, pending.evalBefore, ev);
+      const reviewed = classifySingleMove(
+        pending.plyIndex,
+        pending.move,
+        pending.evalBefore,
+        ev,
+        reviewerElo
+      );
       setReviewedMoves((prev) => {
         const next = prev.slice(0, pending.plyIndex);
         next[pending.plyIndex] = reviewed;
@@ -170,7 +217,12 @@ export function App() {
         useCloud: false,
         onUpdate: (ev) => {
           if (cancelled || ev.fen !== currentFen) return;
-          setLiveEval(ev);
+          setLiveEval((prev) => {
+            if (prev && prev.fen === ev.fen && ev.lines.length < prev.lines.length && ev.depth <= prev.depth) {
+              return prev;
+            }
+            return ev;
+          });
           tryLiveClassify(ev);
         },
       })
@@ -187,7 +239,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentFen, currentPly, isReviewing]);
+  }, [currentFen, currentPly, isReviewing, reviewerElo, meta.whiteElo, meta.blackElo]);
 
   // Auto-play timer
   useEffect(() => {
@@ -238,10 +290,12 @@ export function App() {
       targetStartFen: string,
       targetMoves: StoredMove[],
       depthToUse: number,
-      eloContext?: { whiteElo?: string; blackElo?: string }
+      eloContext?: { whiteElo?: string; blackElo?: string },
+      targetReviewerElo?: ReviewerEloLevel
     ) => {
       if (targetMoves.length === 0) return;
       reviewAbortRef.current?.abort();
+      stockfishService.stop();
       const controller = new AbortController();
       reviewAbortRef.current = controller;
 
@@ -250,11 +304,13 @@ export function App() {
       setRetryState(null);
       setReviewedMoves([]);
       setReviewSummary(null);
+      reviewEvalsRef.current = [];
       setReviewProgress({ current: 0, total: targetMoves.length + 1 });
 
       try {
         const result = await analyzeFullGame(targetStartFen, targetMoves, {
           depth: depthToUse,
+          reviewerElo: targetReviewerElo ?? reviewerElo,
           whiteElo: eloContext?.whiteElo,
           blackElo: eloContext?.blackElo,
           signal: controller.signal,
@@ -264,6 +320,7 @@ export function App() {
             setReviewSummary(partialSummary);
           },
         });
+        reviewEvalsRef.current = result.evalsByPly;
         setReviewedMoves(result.reviewedMoves);
         setReviewSummary(result.summary);
         setMeta((prev) => ({
@@ -276,8 +333,22 @@ export function App() {
         setIsReviewing(false);
       }
     },
-    []
+    [reviewerElo]
   );
+
+  const handleReviewerEloChange = (newElo: ReviewerEloLevel) => {
+    setReviewerElo(newElo);
+    if (reviewEvalsRef.current.length > 1 && moves.length > 0 && !isReviewing) {
+      const { reviewedMoves: updatedMoves, summary: updatedSummary } = reclassifyFromEvals(
+        moves,
+        reviewEvalsRef.current,
+        newElo,
+        { whiteElo: meta.whiteElo, blackElo: meta.blackElo }
+      );
+      setReviewedMoves(updatedMoves);
+      setReviewSummary(updatedSummary);
+    }
+  };
 
   const handleStopReview = () => {
     reviewAbortRef.current?.abort();
@@ -297,6 +368,7 @@ export function App() {
     setMeta(parsed.meta);
     setReviewedMoves([]);
     setReviewSummary(null);
+    reviewEvalsRef.current = [];
     setCurrentPly(parsed.moves.length);
 
     // Auto-orient board to the searched Chess.com / Lichess player's side
@@ -399,6 +471,7 @@ export function App() {
     setCurrentPly(0);
     setReviewedMoves([]);
     setReviewSummary(null);
+    reviewEvalsRef.current = [];
     setMeta({
       whiteName: 'Putih',
       blackName: 'Hitam',
@@ -558,6 +631,38 @@ export function App() {
         {/* Left: Board Stage */}
         <section className="flex flex-col items-center w-full">
           <div className="w-full max-w-[610px] space-y-2.5">
+            {/* Opening & Position HUD Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-[8px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px]">
+              <div className="flex items-center gap-2 min-w-0">
+                <BookOpen className="w-3.5 h-3.5 text-[var(--accent-green)] shrink-0" />
+                {currentOpening?.eco && (
+                  <span className="font-mono-chess font-bold px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--accent-green)] shrink-0">
+                    {currentOpening.eco}
+                  </span>
+                )}
+                <span className="font-semibold text-[var(--text-primary)] truncate">
+                  {currentOpening?.name || 'Posisi Awal / Bebas'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 font-mono-chess">
+                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+                  {gamePhase}
+                </span>
+                <span className="text-[var(--text-secondary)]">
+                  {sideToMove === 'w' ? 'Giliran Putih' : 'Giliran Hitam'}
+                </span>
+                {liveEval && liveEval.fen === currentFen && liveEval.lines[0] && !retryState && (
+                  <button
+                    onClick={() => handlePlayEngineMove(liveEval.lines[0].bestMoveUci)}
+                    className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] text-[var(--accent-green)] font-bold cursor-pointer"
+                    title="Klik untuk menjalankan rekomendasi terbaik Stockfish"
+                  >
+                    Best: {liveEval.lines[0].bestMoveSan} ({formatEval(liveEval.cp, liveEval.mate)})
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* Top Player Bar */}
             <div className="flex items-center justify-between px-2 py-1.5 rounded-[8px] bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs">
               <div className="flex items-center gap-2.5 min-w-0">
@@ -708,9 +813,11 @@ export function App() {
           isReviewing={isReviewing}
           reviewProgress={reviewProgress}
           reviewDepth={reviewDepth}
+          reviewerElo={reviewerElo}
           isAutoPlaying={isAutoPlaying}
           retryState={retryState}
           onReviewDepthChange={setReviewDepth}
+          onReviewerEloChange={handleReviewerEloChange}
           onStartReview={() =>
             runFullReview(startFen, moves, reviewDepth, {
               whiteElo: meta.whiteElo,

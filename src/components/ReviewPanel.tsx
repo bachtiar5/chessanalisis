@@ -23,12 +23,14 @@ import { CATEGORY_ORDER, MOVE_CATEGORIES } from '../data/categories';
 import { EvalGraph } from './EvalGraph';
 import { ExplorerTab } from './ExplorerTab';
 import { computeFairPlayMetrics, formatEval } from '../services/reviewAnalyzer';
+import { REVIEWER_LEVELS, REVIEWER_PROFILES } from '../services/chessCoach';
 import type {
   GameMeta,
   GameReviewSummary,
   PieceColor,
   PositionEval,
   ReviewedMove,
+  ReviewerEloLevel,
 } from '../types/chess';
 
 export interface RetryMistakeState {
@@ -49,9 +51,11 @@ interface ReviewPanelProps {
   isReviewing: boolean;
   reviewProgress: { current: number; total: number };
   reviewDepth: number;
+  reviewerElo: ReviewerEloLevel;
   isAutoPlaying: boolean;
   retryState: RetryMistakeState | null;
   onReviewDepthChange: (d: number) => void;
+  onReviewerEloChange: (elo: ReviewerEloLevel) => void;
   onStartReview: () => void;
   onStopReview: () => void;
   onSelectPly: (ply: number) => void;
@@ -103,9 +107,11 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
   isReviewing,
   reviewProgress,
   reviewDepth,
+  reviewerElo,
   isAutoPlaying,
   retryState,
   onReviewDepthChange,
+  onReviewerEloChange,
   onStartReview,
   onStopReview,
   onSelectPly,
@@ -289,10 +295,17 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                             dangerouslySetInnerHTML={{ __html: currentCat.svgIcon }}
                           />
                         </span>
-                        <span className="font-bold text-sm text-[var(--text-primary)] truncate">
-                          {currentReviewedMove.san}{' '}
-                          <span style={{ color: currentCat.textColor }}>{currentCat.label}</span>
-                        </span>
+                        <div className="min-w-0">
+                          <div className="font-bold text-sm text-[var(--text-primary)] truncate leading-tight">
+                            {currentReviewedMove.san}{' '}
+                            <span style={{ color: currentCat.textColor }}>{currentCat.label}</span>
+                          </div>
+                          {currentReviewedMove.coachTag && (
+                            <div className="text-[10px] font-semibold text-[var(--text-muted)] truncate">
+                              {currentReviewedMove.coachTag} • Coach {REVIEWER_PROFILES[reviewerElo].shortLabel}
+                            </div>
+                          )}
+                        </div>
                       </div>
                       <span className="font-mono-chess text-[11px] font-bold px-2 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-secondary)] shrink-0">
                         {formatEval(currentReviewedMove.evalAfterCp, currentReviewedMove.mateAfter)}
@@ -368,25 +381,52 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
               </button>
             )}
 
-            {/* Review Controls + Depth Selector */}
-            <div className="flex items-center gap-2">
-              <select
-                value={reviewDepth}
-                onChange={(e) => onReviewDepthChange(Number(e.target.value))}
-                disabled={isReviewing}
-                className="px-2.5 py-2 rounded-[8px] text-xs font-semibold border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--accent-green)]"
-                style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
-              >
-                <option value={12}>Cepat (Depth 12)</option>
-                <option value={14}>Standar (Depth 14)</option>
-                <option value={16}>Rata Kanan (Depth 16)</option>
-                <option value={18}>Ultra Deep (Depth 18)</option>
-              </select>
+            {/* Review Controls + Target Elo & Depth Selectors */}
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-1">
+                  <label className="block text-[10px] font-bold text-[var(--text-muted)]">
+                    Level Reviewer (Target Elo)
+                  </label>
+                  <select
+                    value={reviewerElo}
+                    onChange={(e) => onReviewerEloChange(Number(e.target.value) as ReviewerEloLevel)}
+                    disabled={isReviewing}
+                    className="w-full px-2.5 py-1.5 rounded-[8px] text-xs font-semibold border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--accent-green)]"
+                    style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
+                    title={REVIEWER_PROFILES[reviewerElo].description}
+                  >
+                    {REVIEWER_LEVELS.map((lvl) => (
+                      <option key={lvl} value={lvl}>
+                        {REVIEWER_PROFILES[lvl].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-[10px] font-bold text-[var(--text-muted)]">
+                    Kedalaman Engine
+                  </label>
+                  <select
+                    value={reviewDepth}
+                    onChange={(e) => onReviewDepthChange(Number(e.target.value))}
+                    disabled={isReviewing}
+                    className="w-full px-2.5 py-1.5 rounded-[8px] text-xs font-semibold border border-[var(--border-subtle)] focus:outline-none focus:border-[var(--accent-green)]"
+                    style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
+                  >
+                    <option value={12}>Cepat (Depth 12)</option>
+                    <option value={14}>Standar (Depth 14)</option>
+                    <option value={16}>Rata Kanan (Depth 16)</option>
+                    <option value={18}>Ultra Deep (Depth 18)</option>
+                  </select>
+                </div>
+              </div>
 
               {isReviewing ? (
                 <button
                   onClick={onStopReview}
-                  className="flex-1 py-2 px-3 rounded-[8px] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer border"
+                  className="w-full py-2 px-3 rounded-[8px] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer border"
                   style={{
                     backgroundColor: 'oklch(0.35 0.10 25)',
                     borderColor: 'oklch(0.55 0.18 25)',
@@ -402,7 +442,7 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                   disabled={moves.length === 0}
                   className={`${
                     reviewedMoves.length > 0 ? 'chess-btn-secondary' : 'chess-btn-primary'
-                  } flex-1 py-2 px-3 rounded-[8px] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45`}
+                  } w-full py-2 px-3 rounded-[8px] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45`}
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   {reviewedMoves.length > 0 ? 'Review Ulang' : 'Jalankan Full Review'}

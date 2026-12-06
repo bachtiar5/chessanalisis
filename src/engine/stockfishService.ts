@@ -40,6 +40,7 @@ class StockfishService {
   private activeJob: EngineJob | null = null;
   private queuedJob: EngineJob | null = null;
   private awaitingReadyOk = false;
+  private readyWatchdog: number | null = null;
   private nextJobId = 1;
 
   private lineMap = new Map<number, EngineLine>();
@@ -87,6 +88,45 @@ class StockfishService {
     return this.initPromise;
   }
 
+  private armReadyBarrier() {
+    this.awaitingReadyOk = true;
+    if (this.readyWatchdog !== null) window.clearTimeout(this.readyWatchdog);
+    // Safety watchdog so rapid spam clicks can never stall the UCI readyok barrier
+    this.readyWatchdog = window.setTimeout(() => {
+      if (!this.awaitingReadyOk) return;
+      this.awaitingReadyOk = false;
+      this.readyWatchdog = null;
+      if (this.queuedJob) {
+        const next = this.queuedJob;
+        this.queuedJob = null;
+        this.startJobNow(next);
+      }
+    }, 1500);
+  }
+
+  private clearReadyBarrier() {
+    this.awaitingReadyOk = false;
+    if (this.readyWatchdog !== null) {
+      window.clearTimeout(this.readyWatchdog);
+      this.readyWatchdog = null;
+    }
+  }
+
+  public getCachedAny(fen: string): PositionEval | null {
+    let best: PositionEval | null = null;
+    for (const ev of this.evalCache.values()) {
+      if (ev.fen !== fen) continue;
+      if (
+        !best ||
+        ev.lines.length > best.lines.length ||
+        (ev.lines.length === best.lines.length && ev.depth > best.depth)
+      ) {
+        best = ev;
+      }
+    }
+    return best;
+  }
+
   private startJobNow(job: EngineJob) {
     if (!this.worker) return;
     this.activeJob = job;
@@ -106,7 +146,7 @@ class StockfishService {
     // Flush barrier: ignore stale info/bestmove from cancelled search until readyok arrives
     if (this.awaitingReadyOk) {
       if (line.includes('readyok')) {
-        this.awaitingReadyOk = false;
+        this.clearReadyBarrier();
         if (this.queuedJob) {
           const next = this.queuedJob;
           this.queuedJob = null;
@@ -162,7 +202,7 @@ class StockfishService {
         bestMoveSan: pvSan[0] || pvUci[0],
       });
 
-      if (job.onUpdate && multipv === 1 && depth >= 1) {
+      if (job.onUpdate && multipv <= 2 && depth >= 1) {
         job.onUpdate(this.buildSnapshot(job.fen));
       }
     } else if (line.startsWith('bestmove ')) {
@@ -207,7 +247,7 @@ class StockfishService {
     if (this.worker && this.activeJob) {
       const cancelled = this.activeJob;
       this.activeJob = null;
-      this.awaitingReadyOk = true;
+      this.armReadyBarrier();
       this.worker.postMessage('stop');
       this.worker.postMessage('isready');
       cancelled.reject(new Error('Cancelled'));
@@ -335,7 +375,7 @@ class StockfishService {
         const prev = this.activeJob;
         this.activeJob = null;
         this.queuedJob = job;
-        this.awaitingReadyOk = true;
+        this.armReadyBarrier();
         this.worker.postMessage('stop');
         this.worker.postMessage('isready');
         prev.reject(new Error('Superseded'));
