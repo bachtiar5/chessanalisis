@@ -516,6 +516,18 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
               </div>
             )}
 
+            {/* PGN Metadata Strip (Time Control, Termination, Date) */}
+            {(meta.timeControlLabel || meta.termination || meta.date) && (
+              <div className="px-2.5 py-1.5 rounded-[7px] bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <span className="font-semibold text-[var(--text-secondary)] truncate">
+                  {meta.termination || meta.event || 'Pertandingan'}
+                </span>
+                <span className="font-mono-chess shrink-0">
+                  {[meta.timeControlLabel, meta.date].filter(Boolean).join(' • ')}
+                </span>
+              </div>
+            )}
+
             {/* Accuracy Scorecards */}
             <div className="grid grid-cols-2 gap-2.5">
               <div className="chess-elevated p-3 text-center">
@@ -803,9 +815,11 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                   </div>
                 </div>
                 <div className="p-2.5 rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
-                  <div className="text-[11px] text-[var(--text-muted)]">Diabaikan</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    {fairPlay.avgThinkSec !== null ? 'Rata Mikir' : 'Diabaikan'}
+                  </div>
                   <div className="font-mono-chess text-base font-bold text-[var(--text-primary)] mt-0.5">
-                    {fairPlay.filteredCount}
+                    {fairPlay.avgThinkSec !== null ? `${fairPlay.avgThinkSec}s` : fairPlay.filteredCount}
                   </div>
                 </div>
               </div>

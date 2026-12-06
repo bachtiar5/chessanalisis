@@ -264,6 +264,8 @@ export function buildRichCoachInsight(params: {
   evalAfterStr: string;
   mateAfter: number | null;
   reviewerElo: ReviewerEloLevel;
+  clockSec?: number;
+  timeSpentSec?: number;
 }): CoachInsight {
   const {
     san,
@@ -276,11 +278,22 @@ export function buildRichCoachInsight(params: {
     evalAfterStr,
     mateAfter,
     reviewerElo,
+    clockSec,
+    timeSpentSec,
   } = params;
 
   const motif = detectMotif(params);
   const pvHint = bestPvSan.length > 1 ? ` (garis: ${bestPvSan.slice(0, 3).join(' ')})` : '';
   const isBeginner = reviewerElo <= 1200;
+
+  let timeNote = '';
+  if (['mistake', 'miss', 'blunder'].includes(category)) {
+    if (clockSec !== undefined && clockSec <= 15) {
+      timeNote = ` (tekanan waktu: sisa ${Math.max(0, Math.round(clockSec))} dtk)`;
+    } else if (timeSpentSec !== undefined && timeSpentSec <= 2.0) {
+      timeNote = ` (terlalu buru-buru: ${timeSpentSec.toFixed(1)} dtk)`;
+    }
+  }
 
   switch (category) {
     case 'book':
@@ -329,24 +342,24 @@ export function buildRichCoachInsight(params: {
     case 'mistake':
       return {
         tag: motif.tag,
-        comment: `Kesalahan (-${winLoss.toFixed(1)}% peluang). ${
+        comment: `Kesalahan (-${winLoss.toFixed(1)}% peluang)${timeNote}. ${
           motif.tag === 'Bidak Gantung' ? motif.detail + ' ' : ''
         }${bestSan ? `Seharusnya mainkan ${bestSan}${pvHint} agar posisi tetap aman.` : ''}`,
       };
     case 'miss':
       return {
         tag: 'Peluang Terlewat',
-        comment: `Sayang banget! ${san} melewatkan taktik emas${bestSan ? ` lewat ${bestSan}${pvHint}` : ''} yang bisa bikin unggul besar.`,
+        comment: `Sayang banget! ${san} melewatkan taktik emas${timeNote}${bestSan ? ` lewat ${bestSan}${pvHint}` : ''} yang bisa bikin unggul besar.`,
       };
     case 'blunder':
       return {
         tag: mateAfter !== null ? 'Ancaman Skakmat' : motif.tag,
         comment:
           mateAfter !== null
-            ? `Blunder fatal! ${san} membuka ancaman skakmat (${evalAfterStr}). ${
+            ? `Blunder fatal${timeNote}! ${san} membuka ancaman skakmat (${evalAfterStr}). ${
                 bestSan ? `Harusnya bertahan dengan ${bestSan}${pvHint}.` : ''
               }`
-            : `Blunder berat (-${winLoss.toFixed(1)}% peluang)! ${
+            : `Blunder berat (-${winLoss.toFixed(1)}% peluang)${timeNote}! ${
                 motif.tag === 'Bidak Gantung' ? motif.detail + ' ' : ''
               }${bestSan ? `Langkah penyelamat terbaik adalah ${bestSan}${pvHint}.` : ''}`,
       };

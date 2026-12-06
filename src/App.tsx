@@ -54,7 +54,7 @@ import type {
 } from './types/chess';
 
 const DEFAULT_START_FEN = new Chess().fen();
-const APP_VERSION = 'v2.2.1';
+const APP_VERSION = 'v2.3.0';
 const LESSONS_STORAGE_KEY = 'checkreview_completed_lessons_v1';
 
 const INITIAL_PRACTICE_FEEDBACK: PracticeCoachFeedback = {
@@ -73,6 +73,44 @@ interface StoredMove {
   color: PieceColor;
   fenBefore: string;
   fenAfter: string;
+  clockSec?: number;
+  timeSpentSec?: number;
+}
+
+function formatClockDisplay(sec?: number): string | null {
+  if (sec === undefined || !Number.isFinite(sec)) return null;
+  const clamped = Math.max(0, sec);
+  const mins = Math.floor(clamped / 60);
+  const rem = Math.floor(clamped % 60);
+  if (clamped < 20) {
+    return `${mins}:${rem < 10 ? '0' : ''}${rem}.${Math.floor((clamped % 1) * 10)}`;
+  }
+  return `${mins}:${rem < 10 ? '0' : ''}${rem}`;
+}
+
+function pickNearestReviewerElo(wElo?: string, bElo?: string): ReviewerEloLevel | null {
+  const w = wElo ? parseInt(wElo, 10) : NaN;
+  const b = bElo ? parseInt(bElo, 10) : NaN;
+  const avg =
+    Number.isFinite(w) && Number.isFinite(b)
+      ? (w + b) / 2
+      : Number.isFinite(w)
+      ? w
+      : Number.isFinite(b)
+      ? b
+      : NaN;
+  if (!Number.isFinite(avg)) return null;
+  const buckets: ReviewerEloLevel[] = [800, 1200, 1600, 2000, 2500, 3200];
+  let best = buckets[0];
+  let bestDiff = Math.abs(avg - best);
+  for (const lvl of buckets) {
+    const d = Math.abs(avg - lvl);
+    if (d < bestDiff) {
+      best = lvl;
+      bestDiff = d;
+    }
+  }
+  return best;
 }
 
 function getMaterialDiff(fen: string): { whiteAdvantage: number } {
@@ -272,6 +310,8 @@ export function App() {
           buildReviewSummary(next, '', '', {
             whiteElo: meta.whiteElo,
             blackElo: meta.blackElo,
+            result: meta.result,
+            timeClass: meta.timeClass,
           })
         );
         return next;
@@ -450,7 +490,12 @@ export function App() {
       targetStartFen: string,
       targetMoves: StoredMove[],
       depthToUse: number,
-      eloContext?: { whiteElo?: string; blackElo?: string },
+      pgnContext?: {
+        whiteElo?: string;
+        blackElo?: string;
+        result?: string;
+        timeClass?: GameMeta['timeClass'];
+      },
       targetReviewerElo?: ReviewerEloLevel
     ) => {
       if (targetMoves.length === 0) return;
@@ -471,8 +516,7 @@ export function App() {
         const result = await analyzeFullGame(targetStartFen, targetMoves, {
           depth: depthToUse,
           reviewerElo: targetReviewerElo ?? reviewerElo,
-          whiteElo: eloContext?.whiteElo,
-          blackElo: eloContext?.blackElo,
+          pgnContext,
           signal: controller.signal,
           onProgress: (current, total, partialMoves, partialSummary) => {
             setReviewProgress({ current, total });
@@ -503,7 +547,12 @@ export function App() {
         moves,
         reviewEvalsRef.current,
         newElo,
-        { whiteElo: meta.whiteElo, blackElo: meta.blackElo }
+        {
+          whiteElo: meta.whiteElo,
+          blackElo: meta.blackElo,
+          result: meta.result,
+          timeClass: meta.timeClass,
+        }
       );
       setReviewedMoves(updatedMoves);
       setReviewSummary(updatedSummary);
@@ -541,12 +590,26 @@ export function App() {
       }
     }
 
+    // Auto-match Reviewer Elo to the PGN's actual rating tier for fair classifications
+    const autoElo = pickNearestReviewerElo(parsed.meta.whiteElo, parsed.meta.blackElo);
+    if (autoElo) {
+      setReviewerElo(autoElo);
+    }
+
     if (autoReview && parsed.moves.length > 0) {
       setIsReviewing(true);
-      runFullReview(parsed.startFen, parsed.moves, reviewDepth, {
-        whiteElo: parsed.meta.whiteElo,
-        blackElo: parsed.meta.blackElo,
-      });
+      runFullReview(
+        parsed.startFen,
+        parsed.moves,
+        reviewDepth,
+        {
+          whiteElo: parsed.meta.whiteElo,
+          blackElo: parsed.meta.blackElo,
+          result: parsed.meta.result,
+          timeClass: parsed.meta.timeClass,
+        },
+        autoElo ?? reviewerElo
+      );
     } else {
       setIsReviewing(false);
     }
@@ -848,6 +911,19 @@ export function App() {
   const displayedCp = currentReviewMove ? currentReviewMove.evalAfterCp : liveEval?.cp ?? 0;
   const displayedMate = currentReviewMove ? currentReviewMove.mateAfter : liveEval?.mate ?? null;
 
+  // Live clock lookup for White & Black at currentPly (from PGN [%clk ...])
+  const currentClocks = useMemo(() => {
+    let wClock: number | undefined;
+    let bClock: number | undefined;
+    for (let i = Math.min(currentPly, moves.length) - 1; i >= 0; i--) {
+      const mv = moves[i];
+      if (mv.color === 'w' && wClock === undefined && mv.clockSec !== undefined) wClock = mv.clockSec;
+      if (mv.color === 'b' && bClock === undefined && mv.clockSec !== undefined) bClock = mv.clockSec;
+      if (wClock !== undefined && bClock !== undefined) break;
+    }
+    return { w: formatClockDisplay(wClock), b: formatClockDisplay(bClock), wRaw: wClock, bRaw: bClock };
+  }, [moves, currentPly]);
+
   const topPlayer =
     orientation === 'w'
       ? {
@@ -855,12 +931,16 @@ export function App() {
           elo: meta.blackElo,
           color: 'b' as PieceColor,
           adv: material.whiteAdvantage < 0 ? Math.abs(material.whiteAdvantage) : 0,
+          clock: currentClocks.b,
+          lowTime: currentClocks.bRaw !== undefined && currentClocks.bRaw <= 20,
         }
       : {
           name: meta.whiteName,
           elo: meta.whiteElo,
           color: 'w' as PieceColor,
           adv: material.whiteAdvantage > 0 ? material.whiteAdvantage : 0,
+          clock: currentClocks.w,
+          lowTime: currentClocks.wRaw !== undefined && currentClocks.wRaw <= 20,
         };
 
   const bottomPlayer =
@@ -870,12 +950,16 @@ export function App() {
           elo: meta.whiteElo,
           color: 'w' as PieceColor,
           adv: material.whiteAdvantage > 0 ? material.whiteAdvantage : 0,
+          clock: currentClocks.w,
+          lowTime: currentClocks.wRaw !== undefined && currentClocks.wRaw <= 20,
         }
       : {
           name: meta.blackName,
           elo: meta.blackElo,
           color: 'b' as PieceColor,
           adv: material.whiteAdvantage < 0 ? Math.abs(material.whiteAdvantage) : 0,
+          clock: currentClocks.b,
+          lowTime: currentClocks.bRaw !== undefined && currentClocks.bRaw <= 20,
         };
 
   return (
@@ -1074,11 +1158,24 @@ export function App() {
                   </span>
                 )}
               </div>
-              {meta.result !== '*' && (
-                <span className="font-mono-chess text-[11px] font-bold px-2 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
-                  {meta.result}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {topPlayer.clock && (
+                  <span
+                    className="font-mono-chess text-xs font-bold px-2 py-0.5 rounded"
+                    style={{
+                      backgroundColor: topPlayer.lowTime ? 'oklch(0.36 0.14 25)' : 'var(--bg-canvas)',
+                      color: topPlayer.lowTime ? 'oklch(0.96 0.01 25)' : 'var(--text-primary)',
+                    }}
+                  >
+                    {topPlayer.clock}
+                  </span>
+                )}
+                {meta.result !== '*' && (
+                  <span className="font-mono-chess text-[11px] font-bold px-2 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
+                    {meta.result}
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* Eval Bar + Framed Board */}
@@ -1148,7 +1245,18 @@ export function App() {
                 )}
               </div>
 
-              <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-2.5 text-[11px] text-[var(--text-muted)]">
+                {bottomPlayer.clock && (
+                  <span
+                    className="font-mono-chess text-xs font-bold px-2 py-0.5 rounded"
+                    style={{
+                      backgroundColor: bottomPlayer.lowTime ? 'oklch(0.36 0.14 25)' : 'var(--bg-canvas)',
+                      color: bottomPlayer.lowTime ? 'oklch(0.96 0.01 25)' : 'var(--text-primary)',
+                    }}
+                  >
+                    {bottomPlayer.clock}
+                  </span>
+                )}
                 <label className="flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
@@ -1325,6 +1433,8 @@ export function App() {
               runFullReview(startFen, moves, reviewDepth, {
                 whiteElo: meta.whiteElo,
                 blackElo: meta.blackElo,
+                result: meta.result,
+                timeClass: meta.timeClass,
               })
             }
             onStopReview={handleStopReview}

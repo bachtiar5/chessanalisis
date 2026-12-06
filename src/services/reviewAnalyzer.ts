@@ -4,12 +4,20 @@ import { ensureEcoBookLoaded, isKnownEcoPosition, lookupOpening } from '../data/
 import { CATEGORY_ORDER } from '../data/categories';
 import { buildRichCoachInsight, REVIEWER_PROFILES } from './chessCoach';
 import type {
+  GameMeta,
   GameReviewSummary,
   MoveCategoryKey,
   PositionEval,
   ReviewedMove,
   ReviewerEloLevel,
 } from '../types/chess';
+
+export interface PgnReviewContext {
+  whiteElo?: string;
+  blackElo?: string;
+  result?: string;
+  timeClass?: GameMeta['timeClass'];
+}
 
 const PIECE_VAL: Record<string, number> = {
   p: 100,
@@ -105,31 +113,67 @@ function estimatePerformanceElo(params: {
   accuracy: number;
   acpl: number;
   blunders: number;
+  timeTroubleBlunders: number;
   mistakes: number;
   brilliants: number;
   nonBookCount: number;
-  anchorElo: number | null;
+  ownElo: number | null;
+  oppElo: number | null;
+  outcome: 'win' | 'loss' | 'draw' | 'unknown';
+  timeClass?: GameMeta['timeClass'];
 }): number {
-  const { accuracy, acpl, blunders, mistakes, brilliants, nonBookCount, anchorElo } = params;
+  const {
+    accuracy,
+    acpl,
+    blunders,
+    timeTroubleBlunders,
+    mistakes,
+    brilliants,
+    nonBookCount,
+    ownElo,
+    oppElo,
+    outcome,
+    timeClass,
+  } = params;
   const confidence = Math.min(1, nonBookCount / 12);
+  const effectiveBlunders = Math.max(0, blunders - timeTroubleBlunders * 0.5);
+
+  // Bullet/Blitz naturally produce slightly lower accuracy & higher ACPL than Rapid/Classical
+  const tcAccOffset =
+    timeClass === 'bullet' ? -3.5 : timeClass === 'blitz' ? -1.5 : timeClass === 'classical' ? 1.5 : 0;
+  const tcCplOffset =
+    timeClass === 'bullet' ? 16 : timeClass === 'blitz' ? 8 : timeClass === 'classical' ? -6 : 0;
+
+  const anchorElo =
+    ownElo !== null && oppElo !== null
+      ? Math.round(ownElo * 0.45 + oppElo * 0.55)
+      : ownElo ?? oppElo;
 
   if (anchorElo !== null) {
-    // Chess.com-style rating-anchored game performance
-    const expAcc = expectedAccuracyForElo(anchorElo);
-    const accDelta = (accuracy - expAcc) * 28;
-    const cplRef = Math.max(12, 135 - (anchorElo - 500) * 0.052);
-    const cplDelta = Math.max(-240, Math.min(260, (cplRef - acpl) * 2.8));
-    const tacticalAdj = brilliants * 50 - blunders * 45 - mistakes * 18;
+    const expAcc = expectedAccuracyForElo(anchorElo) + tcAccOffset;
+    const accDelta = (accuracy - expAcc) * 26;
+    const cplRef = Math.max(12, 135 - (anchorElo - 500) * 0.052) + tcCplOffset;
+    const cplDelta = Math.max(-240, Math.min(260, (cplRef - acpl) * 2.6));
+    const outcomeAdj = outcome === 'win' ? 65 : outcome === 'loss' ? -55 : 0;
+    const tacticalAdj = brilliants * 50 - effectiveBlunders * 45 - mistakes * 16;
 
-    const raw = anchorElo + (accDelta * 0.65 + cplDelta * 0.35 + tacticalAdj) * (0.5 + 0.5 * confidence);
+    let raw =
+      anchorElo +
+      (accDelta * 0.6 + cplDelta * 0.3 + outcomeAdj + tacticalAdj) * (0.5 + 0.5 * confidence);
+
+    // Prevent losing side from getting unrealistically inflated above their own rating + 200
+    if (outcome === 'loss' && ownElo !== null && accuracy < 86) {
+      raw = Math.min(raw, ownElo + 175);
+    }
+
     const clamped = Math.max(250, Math.min(3100, raw));
     return Math.round(clamped / 50) * 50;
   }
 
   // Unrated statistical regression combining Volatility-Weighted Accuracy + ACPL
-  const accCurve = 300 + Math.pow(Math.max(0, Math.min(100, accuracy)) / 100, 2.05) * 2500;
-  const cplCurve = Math.max(350, Math.min(2850, 2900 - Math.log(Math.max(5, acpl) + 4) * 560));
-  const blended = accCurve * 0.58 + cplCurve * 0.42 + brilliants * 50 - blunders * 60 - mistakes * 20;
+  const accCurve = 300 + Math.pow(Math.max(0, Math.min(100, accuracy - tcAccOffset)) / 100, 2.05) * 2500;
+  const cplCurve = Math.max(350, Math.min(2850, 2900 - Math.log(Math.max(5, acpl - tcCplOffset) + 4) * 560));
+  const blended = accCurve * 0.58 + cplCurve * 0.42 + brilliants * 50 - effectiveBlunders * 60 - mistakes * 20;
 
   const damped = 1200 * (1 - confidence) + blended * confidence;
   return Math.max(250, Math.min(2950, Math.round(damped / 50) * 50));
@@ -180,6 +224,8 @@ export function classifySingleMove(
     color: 'w' | 'b';
     fenBefore: string;
     fenAfter: string;
+    clockSec?: number;
+    timeSpentSec?: number;
   },
   evBefore: PositionEval,
   evAfter: PositionEval,
@@ -324,6 +370,8 @@ export function classifySingleMove(
     evalAfterStr,
     mateAfter: evAfter.mate,
     reviewerElo,
+    clockSec: mv.clockSec,
+    timeSpentSec: mv.timeSpentSec,
   });
 
   return {
@@ -353,6 +401,8 @@ export function classifySingleMove(
     coachTag: insight.tag,
     comment: insight.comment,
     bestPvSan,
+    clockSec: mv.clockSec,
+    timeSpentSec: mv.timeSpentSec,
     isForcedOrBook,
     complexityWeight,
   };
@@ -369,12 +419,13 @@ export async function analyzeFullGame(
     color: 'w' | 'b';
     fenBefore: string;
     fenAfter: string;
+    clockSec?: number;
+    timeSpentSec?: number;
   }>,
   options: {
     depth?: number;
     reviewerElo?: ReviewerEloLevel;
-    whiteElo?: string;
-    blackElo?: string;
+    pgnContext?: PgnReviewContext;
     onProgress?: (
       current: number,
       total: number,
@@ -394,7 +445,7 @@ export async function analyzeFullGame(
   let lastOpeningName = '';
   let lastOpeningEco = '';
 
-  const eloContext = { whiteElo: options.whiteElo, blackElo: options.blackElo };
+  const pgnContext = options.pgnContext;
 
   for (let i = 0; i < totalPositions; i++) {
     if (options.signal?.aborted) {
@@ -421,14 +472,14 @@ export async function analyzeFullGame(
       reviewedMoves,
       lastOpeningName,
       lastOpeningEco,
-      eloContext
+      pgnContext
     );
     options.onProgress?.(i + 1, totalPositions, [...reviewedMoves], partialSummary);
   }
 
   return {
     reviewedMoves,
-    summary: buildReviewSummary(reviewedMoves, lastOpeningName, lastOpeningEco, eloContext),
+    summary: buildReviewSummary(reviewedMoves, lastOpeningName, lastOpeningEco, pgnContext),
     evalsByPly,
   };
 }
@@ -443,10 +494,12 @@ export function reclassifyFromEvals(
     color: 'w' | 'b';
     fenBefore: string;
     fenAfter: string;
+    clockSec?: number;
+    timeSpentSec?: number;
   }>,
   evalsByPly: PositionEval[],
   reviewerElo: ReviewerEloLevel,
-  eloContext?: { whiteElo?: string; blackElo?: string }
+  pgnContext?: PgnReviewContext
 ): { reviewedMoves: ReviewedMove[]; summary: GameReviewSummary } {
   const reviewedMoves: ReviewedMove[] = [];
   let lastOpeningName = '';
@@ -466,7 +519,7 @@ export function reclassifyFromEvals(
 
   return {
     reviewedMoves,
-    summary: buildReviewSummary(reviewedMoves, lastOpeningName, lastOpeningEco, eloContext),
+    summary: buildReviewSummary(reviewedMoves, lastOpeningName, lastOpeningEco, pgnContext),
   };
 }
 
@@ -474,7 +527,7 @@ export function buildReviewSummary(
   reviewedMoves: ReviewedMove[],
   fallbackOpening = '',
   fallbackEco = '',
-  eloContext?: { whiteElo?: string; blackElo?: string }
+  pgnContext?: PgnReviewContext
 ): GameReviewSummary {
   const emptyCounts = (): Record<MoveCategoryKey, number> => {
     const rec = {} as Record<MoveCategoryKey, number>;
@@ -488,9 +541,15 @@ export function buildReviewSummary(
 
   const wNonBook: ReviewedMove[] = [];
   const bNonBook: ReviewedMove[] = [];
+  let wTimeTroubleBlunders = 0;
+  let bTimeTroubleBlunders = 0;
 
   for (const m of reviewedMoves) {
     counts[m.color][m.category] += 1;
+    if (m.category === 'blunder' && m.clockSec !== undefined && m.clockSec <= 15) {
+      if (m.color === 'w') wTimeTroubleBlunders++;
+      else bTimeTroubleBlunders++;
+    }
     if (!m.isForcedOrBook) {
       if (m.color === 'w') wNonBook.push(m);
       else bNonBook.push(m);
@@ -512,12 +571,14 @@ export function buildReviewSummary(
   const whiteAcpl = calcAcpl(wNonBook);
   const blackAcpl = calcAcpl(bNonBook);
 
-  const wRealElo = parseNumericElo(eloContext?.whiteElo);
-  const bRealElo = parseNumericElo(eloContext?.blackElo);
-  const gameAnchor =
-    wRealElo !== null && bRealElo !== null
-      ? Math.round((wRealElo + bRealElo) / 2)
-      : wRealElo ?? bRealElo;
+  const wRealElo = parseNumericElo(pgnContext?.whiteElo);
+  const bRealElo = parseNumericElo(pgnContext?.blackElo);
+
+  const res = pgnContext?.result || '*';
+  const wOutcome: 'win' | 'loss' | 'draw' | 'unknown' =
+    res === '1-0' ? 'win' : res === '0-1' ? 'loss' : res === '1/2-1/2' || res === '½-½' ? 'draw' : 'unknown';
+  const bOutcome: 'win' | 'loss' | 'draw' | 'unknown' =
+    res === '0-1' ? 'win' : res === '1-0' ? 'loss' : res === '1/2-1/2' || res === '½-½' ? 'draw' : 'unknown';
 
   const hasWhiteMoves = reviewedMoves.some((m) => m.color === 'w');
   const hasBlackMoves = reviewedMoves.some((m) => m.color === 'b');
@@ -532,10 +593,14 @@ export function buildReviewSummary(
           accuracy: whiteAccuracy,
           acpl: whiteAcpl,
           blunders: counts.w.blunder,
+          timeTroubleBlunders: wTimeTroubleBlunders,
           mistakes: counts.w.mistake + counts.w.miss,
           brilliants: counts.w.brilliant,
           nonBookCount: wNonBook.length,
-          anchorElo: gameAnchor,
+          ownElo: wRealElo,
+          oppElo: bRealElo,
+          outcome: wOutcome,
+          timeClass: pgnContext?.timeClass,
         })
       : 0,
     blackEstElo: hasBlackMoves
@@ -543,13 +608,17 @@ export function buildReviewSummary(
           accuracy: blackAccuracy,
           acpl: blackAcpl,
           blunders: counts.b.blunder,
+          timeTroubleBlunders: bTimeTroubleBlunders,
           mistakes: counts.b.mistake + counts.b.miss,
           brilliants: counts.b.brilliant,
           nonBookCount: bNonBook.length,
-          anchorElo: gameAnchor,
+          ownElo: bRealElo,
+          oppElo: wRealElo,
+          outcome: bOutcome,
+          timeClass: pgnContext?.timeClass,
         })
       : 0,
-    eloAnchored: gameAnchor !== null,
+    eloAnchored: wRealElo !== null || bRealElo !== null,
     counts,
     openingEco: openingEco || undefined,
     openingName: openingName || 'Standard Game',
@@ -565,6 +634,8 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
       engineMatchPct: 0,
       avgAccuracy: 0,
       avgCpl: 0,
+      avgThinkSec: null as number | null,
+      roboticTiming: false,
       suspicionScore: 0,
       verdict: 'waiting' as const,
     };
@@ -572,6 +643,20 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
 
   const filtered = targetMoves.filter((m) => m.isForcedOrBook);
   const tested = targetMoves.filter((m) => !m.isForcedOrBook);
+
+  const thinkTimes = tested
+    .map((m) => m.timeSpentSec)
+    .filter((v): v is number => v !== undefined && Number.isFinite(v));
+  const avgThinkSec =
+    thinkTimes.length > 0
+      ? Math.round((thinkTimes.reduce((s, v) => s + v, 0) / thinkTimes.length) * 10) / 10
+      : null;
+  const timeCv =
+    thinkTimes.length >= 10 && avgThinkSec && avgThinkSec > 0
+      ? stdDev(thinkTimes) / avgThinkSec
+      : null;
+  // Eerily uniform move timing (e.g. 4-6s every single move regardless of complexity)
+  const roboticTiming = timeCv !== null && avgThinkSec !== null && avgThinkSec >= 2.5 && timeCv < 0.32;
 
   const avgAccuracy = computeLichessGameAccuracy(reviewedMoves, targetColor);
   const avgCpl = tested.length
@@ -602,6 +687,8 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
       engineMatchPct: Math.round(engineMatchPct),
       avgAccuracy,
       avgCpl,
+      avgThinkSec,
+      roboticTiming: false,
       suspicionScore: 0,
       verdict: 'waiting' as const,
     };
@@ -619,12 +706,13 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
       ? 18
       : 0;
   const accSignal = avgAccuracy >= 96 ? 100 : avgAccuracy >= 92 ? 65 : avgAccuracy >= 88 ? 28 : 0;
+  const timingBoost = roboticTiming && avgCpl <= 22 ? 12 : 0;
 
   const sampleConfidence = Math.min(1, tested.length / 20);
   const humanErrorPenalty = blunderCount * 35 + mistakeCount * 16;
 
   let score = Math.round(
-    ((matchSignal * 0.45 + cplSignal * 0.35 + accSignal * 0.2) - humanErrorPenalty) *
+    ((matchSignal * 0.45 + cplSignal * 0.35 + accSignal * 0.2) + timingBoost - humanErrorPenalty) *
       sampleConfidence
   );
 
@@ -646,6 +734,8 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
     engineMatchPct: Math.round(engineMatchPct),
     avgAccuracy,
     avgCpl,
+    avgThinkSec,
+    roboticTiming,
     suspicionScore: score,
     verdict,
   };

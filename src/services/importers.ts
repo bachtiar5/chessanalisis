@@ -13,8 +13,70 @@ export interface ParsedGameResult {
     color: 'w' | 'b';
     fenBefore: string;
     fenAfter: string;
+    clockSec?: number;
+    timeSpentSec?: number;
   }>;
   meta: GameMeta;
+}
+
+function parseClockToSeconds(clkStr: string): number | undefined {
+  const parts = clkStr.trim().split(':').map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return undefined;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return undefined;
+}
+
+function parseTimeControlInfo(raw?: string): {
+  baseSec?: number;
+  incSec: number;
+  label?: string;
+  timeClass?: GameMeta['timeClass'];
+} {
+  if (!raw || raw === '-' || raw === '?') return { incSec: 0 };
+  if (raw.includes('/')) {
+    return { incSec: 0, label: 'Daily', timeClass: 'daily' };
+  }
+  const [baseStr, incStr] = raw.split('+');
+  const baseSec = parseInt(baseStr, 10);
+  const incSec = incStr ? parseInt(incStr, 10) || 0 : 0;
+  if (!Number.isFinite(baseSec) || baseSec <= 0) return { incSec: 0 };
+
+  const estTotal = baseSec + incSec * 40;
+  let timeClass: GameMeta['timeClass'] = 'rapid';
+  if (estTotal < 180) timeClass = 'bullet';
+  else if (estTotal < 480) timeClass = 'blitz';
+  else if (estTotal < 1500) timeClass = 'rapid';
+  else timeClass = 'classical';
+
+  const mins = baseSec >= 60 ? `${Math.round(baseSec / 60)}` : `${baseSec}s`;
+  const label = `${mins}${incSec > 0 ? `+${incSec}` : '+0'} ${
+    timeClass.charAt(0).toUpperCase() + timeClass.slice(1)
+  }`;
+  return { baseSec, incSec, label, timeClass };
+}
+
+// Extract [%clk H:MM:SS.d] annotations in exact ply order from raw PGN move text
+function extractClocksFromPgn(pgn: string): Array<number | undefined> {
+  const body = pgn.replace(/^\[[^\]]*\]\s*$/gm, '').trim();
+  const clocks: Array<number | undefined> = [];
+  const regex = /\[%clk\s+([0-9:.]+)\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(body)) !== null) {
+    clocks.push(parseClockToSeconds(m[1]));
+  }
+  return clocks;
+}
+
+// Robust header parser so metadata (WhiteElo, BlackElo, Termination, etc.) is never lost
+function extractRawHeaders(pgn: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  const regex = /^\s*\[([A-Za-z0-9_]+)\s+"([^"]*)"\]\s*$/gm;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(pgn)) !== null) {
+    map[m[1]] = m[2];
+  }
+  return map;
 }
 
 export async function fetchChessComRecentGames(username: string): Promise<ImportedGamePreview[]> {
@@ -232,17 +294,34 @@ export async function parseUniversalInput(
     }
   }
 
-  const headers = chess.getHeaders();
+  const headers = { ...extractRawHeaders(trimmed), ...chess.getHeaders() };
   const startFen = headers.FEN || new Chess().fen();
   const history = chess.history({ verbose: true });
+  const rawClocks = extractClocksFromPgn(trimmed);
+  const tcInfo = parseTimeControlInfo(headers.TimeControl);
 
   const replay = new Chess(startFen);
   const moves: ParsedGameResult['moves'] = [];
+  let lastClockW: number | undefined = tcInfo.baseSec;
+  let lastClockB: number | undefined = tcInfo.baseSec;
 
-  for (const m of history) {
+  for (let i = 0; i < history.length; i++) {
+    const m = history[i];
     const fenBefore = replay.fen();
     const res = replay.move({ from: m.from, to: m.to, promotion: m.promotion });
     if (!res) break;
+
+    const clk = rawClocks.length === history.length ? rawClocks[i] : undefined;
+    let timeSpentSec: number | undefined;
+    if (clk !== undefined) {
+      const prevClk = res.color === 'w' ? lastClockW : lastClockB;
+      if (prevClk !== undefined) {
+        timeSpentSec = Math.max(0.1, Math.round((prevClk + tcInfo.incSec - clk) * 10) / 10);
+      }
+      if (res.color === 'w') lastClockW = clk;
+      else lastClockB = clk;
+    }
+
     moves.push({
       from: res.from,
       to: res.to,
@@ -252,6 +331,8 @@ export async function parseUniversalInput(
       color: res.color,
       fenBefore,
       fenAfter: replay.fen(),
+      clockSec: clk,
+      timeSpentSec,
     });
   }
 
@@ -270,8 +351,12 @@ export async function parseUniversalInput(
       blackName: headers.Black || 'Hitam',
       blackElo: headers.BlackElo && headers.BlackElo !== '?' ? headers.BlackElo : undefined,
       result: headers.Result || '*',
-      date: headers.Date,
+      date: headers.Date && headers.Date !== '????.??.??' ? headers.Date : undefined,
       timeControl: headers.TimeControl,
+      timeControlLabel: tcInfo.label,
+      timeClass: tcInfo.timeClass,
+      termination: headers.Termination,
+      eco: headers.ECO,
       event: headers.Event,
       opening: headers.Opening || openingFromUrl,
       source: overrideSource ?? 'pgn',

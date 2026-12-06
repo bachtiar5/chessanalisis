@@ -66,6 +66,8 @@ export interface ReviewedMove {
   coachTag: string;
   comment: string;
   bestPvSan: string[];
+  clockSec?: number;
+  timeSpentSec?: number;
   isForcedOrBook: boolean;
   complexityWeight: number;
 }
@@ -78,6 +80,10 @@ export interface GameMeta {
   result: string;
   date?: string;
   timeControl?: string;
+  timeControlLabel?: string;
+  timeClass?: 'bullet' | 'blitz' | 'rapid' | 'classical' | 'daily';
+  termination?: string;
+  eco?: string;
   event?: string;
   opening?: string;
   source: 'manual' | 'chesscom' | 'lichess' | 'pgn' | 'fen';
