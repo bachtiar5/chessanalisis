@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowRight,
+  BookOpen,
+  CheckCircle2,
   ChevronFirst,
   ChevronLast,
   ChevronLeft,
@@ -10,13 +12,16 @@ import {
   Cpu,
   Pause,
   Play,
+  RotateCcw,
   RotateCw,
   ShieldAlert,
   Sparkles,
   Square,
+  X,
 } from 'lucide-react';
 import { CATEGORY_ORDER, MOVE_CATEGORIES } from '../data/categories';
 import { EvalGraph } from './EvalGraph';
+import { ExplorerTab } from './ExplorerTab';
 import { computeFairPlayMetrics, formatEval } from '../services/reviewAnalyzer';
 import type {
   GameMeta,
@@ -26,8 +31,16 @@ import type {
   ReviewedMove,
 } from '../types/chess';
 
+export interface RetryMistakeState {
+  ply: number;
+  move: ReviewedMove;
+  status: 'asking' | 'wrong' | 'solved';
+  triedSan?: string;
+}
+
 interface ReviewPanelProps {
   meta: GameMeta;
+  currentFen: string;
   moves: Array<{ san: string; color: PieceColor }>;
   reviewedMoves: ReviewedMove[];
   summary: GameReviewSummary | null;
@@ -37,6 +50,7 @@ interface ReviewPanelProps {
   reviewProgress: { current: number; total: number };
   reviewDepth: number;
   isAutoPlaying: boolean;
+  retryState: RetryMistakeState | null;
   onReviewDepthChange: (d: number) => void;
   onStartReview: () => void;
   onStopReview: () => void;
@@ -44,6 +58,9 @@ interface ReviewPanelProps {
   onToggleAutoPlay: () => void;
   onFlipBoard: () => void;
   onPlayEngineMove: (uci: string) => void;
+  onStartRetry: (move: ReviewedMove) => void;
+  onCancelRetry: () => void;
+  onRevealRetrySolution: () => void;
   onCopyPgn: () => void;
   onCopyFen: () => void;
 }
@@ -77,6 +94,7 @@ const CoachAvatar: React.FC<{ moodColor?: string }> = ({ moodColor = 'oklch(0.69
 
 export const ReviewPanel: React.FC<ReviewPanelProps> = ({
   meta,
+  currentFen,
   moves,
   reviewedMoves,
   summary,
@@ -86,6 +104,7 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
   reviewProgress,
   reviewDepth,
   isAutoPlaying,
+  retryState,
   onReviewDepthChange,
   onStartReview,
   onStopReview,
@@ -93,10 +112,13 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
   onToggleAutoPlay,
   onFlipBoard,
   onPlayEngineMove,
+  onStartRetry,
+  onCancelRetry,
+  onRevealRetrySolution,
   onCopyPgn,
   onCopyFen,
 }) => {
-  const [activeTab, setActiveTab] = useState<'review' | 'analysis' | 'fairplay'>('review');
+  const [activeTab, setActiveTab] = useState<'review' | 'analysis' | 'explorer' | 'fairplay'>('review');
   const [fairPlayTarget, setFairPlayTarget] = useState<PieceColor>('b');
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const activeMoveRef = useRef<HTMLButtonElement>(null);
@@ -143,12 +165,13 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
     <aside className="chess-surface flex flex-col h-full lg:max-h-[calc(100vh-5.5rem)] overflow-hidden">
       {/* Top Tabs */}
       <div
-        className="grid grid-cols-3 border-b border-[var(--border-subtle)]"
+        className="grid grid-cols-4 border-b border-[var(--border-subtle)]"
         style={{ backgroundColor: 'var(--bg-elevated)' }}
       >
         {[
-          { id: 'review', label: 'Game Review', icon: Sparkles },
+          { id: 'review', label: 'Review', icon: Sparkles },
           { id: 'analysis', label: 'Analisis', icon: Cpu },
+          { id: 'explorer', label: 'Explorer', icon: BookOpen },
           { id: 'fairplay', label: 'Fair-Play', icon: ShieldAlert },
         ].map((t) => {
           const Icon = t.icon;
@@ -174,6 +197,74 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
       <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
         {activeTab === 'review' && (
           <>
+            {/* Retry Mistake Interactive Trainer Banner */}
+            {retryState && (
+              <div
+                className="coach-enter p-3 rounded-[10px] border space-y-2"
+                style={{
+                  backgroundColor:
+                    retryState.status === 'solved'
+                      ? 'oklch(0.30 0.08 130)'
+                      : retryState.status === 'wrong'
+                      ? 'oklch(0.30 0.09 25)'
+                      : 'oklch(0.28 0.05 220)',
+                  borderColor:
+                    retryState.status === 'solved'
+                      ? 'var(--accent-green)'
+                      : retryState.status === 'wrong'
+                      ? 'oklch(0.56 0.21 25)'
+                      : 'oklch(0.62 0.11 220)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-extrabold text-[var(--text-primary)]">
+                    {retryState.status === 'solved' ? (
+                      <CheckCircle2 className="w-4 h-4 text-[var(--accent-green)]" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5 text-[var(--accent-green)]" />
+                    )}
+                    <span>
+                      {retryState.status === 'solved'
+                        ? `Tepat! ${retryState.move.bestMoveSan} adalah langkah terbaik`
+                        : retryState.status === 'wrong'
+                        ? `${retryState.triedSan} kurang tepat — coba lagi!`
+                        : `Mode Latihan: Temukan langkah lebih baik dari ${retryState.move.san}`}
+                    </span>
+                  </div>
+                  <button
+                    onClick={onCancelRetry}
+                    className="p-1 rounded hover:bg-black/20 text-[var(--text-secondary)] cursor-pointer"
+                    title="Keluar Mode Latihan"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                  <span>
+                    {retryState.status === 'solved'
+                      ? 'Mantap! Klik Kembali untuk lanjut menelusuri game.'
+                      : 'Gerakkan bidak langsung di papan (panah engine disembunyikan).'}
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {retryState.status !== 'solved' && (
+                      <button
+                        onClick={onRevealRetrySolution}
+                        className="px-2 py-1 rounded bg-black/25 hover:bg-black/40 font-bold text-[var(--text-primary)] cursor-pointer"
+                      >
+                        Lihat Jawaban
+                      </button>
+                    )}
+                    <button
+                      onClick={onCancelRetry}
+                      className="px-2 py-1 rounded bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] font-bold text-[var(--text-primary)] cursor-pointer"
+                    >
+                      Selesai
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Chess.com Coach Avatar + Speech Bubble */}
             <div className="flex items-start gap-3">
               <CoachAvatar moodColor={currentCat?.bg} />
@@ -216,16 +307,25 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                       ['inaccuracy', 'mistake', 'miss', 'blunder'].includes(
                         currentReviewedMove.category
                       ) && (
-                        <div className="pt-1.5 flex items-center justify-between text-xs border-t border-[var(--border-subtle)]">
+                        <div className="pt-1.5 flex items-center justify-between gap-2 text-xs border-t border-[var(--border-subtle)]">
                           <span className="text-[var(--text-muted)]">
                             Terbaik:{' '}
                             <strong className="font-mono-chess text-[var(--accent-green)]">
                               {currentReviewedMove.bestMoveSan}
                             </strong>
+                            <span className="ml-1.5 font-mono-chess text-[11px]">
+                              (-{currentReviewedMove.winPctLoss.toFixed(1)}%)
+                            </span>
                           </span>
-                          <span className="font-mono-chess text-[11px] text-[var(--text-muted)]">
-                            -{currentReviewedMove.winPctLoss.toFixed(1)}% win
-                          </span>
+                          <button
+                            onClick={() => onStartRetry(currentReviewedMove)}
+                            className="px-2 py-1 rounded-[6px] text-[11px] font-bold chess-btn-secondary flex items-center gap-1 cursor-pointer shrink-0"
+                            style={{ color: 'var(--accent-green)' }}
+                            title="Latih ulang posisi ini tanpa bantuan panah engine"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Coba Ulang
+                          </button>
                         </div>
                       )}
                   </div>
@@ -377,7 +477,8 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                   {summary && reviewedMoves.length > 0 ? `${summary.whiteAccuracy.toFixed(1)}%` : '—'}
                 </div>
                 <div className="mt-1.5 text-[11px] text-[var(--text-muted)] font-mono-chess">
-                  Est. Elo: {summary?.whiteEstElo || '—'}
+                  Est. Elo: <strong className="text-[var(--text-secondary)]">{summary?.whiteEstElo || '—'}</strong>
+                  {summary && reviewedMoves.length > 0 ? ` • ACPL ${summary.whiteAcpl}` : ''}
                 </div>
               </div>
 
@@ -392,10 +493,17 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                   {summary && reviewedMoves.length > 0 ? `${summary.blackAccuracy.toFixed(1)}%` : '—'}
                 </div>
                 <div className="mt-1.5 text-[11px] text-[var(--text-muted)] font-mono-chess">
-                  Est. Elo: {summary?.blackEstElo || '—'}
+                  Est. Elo: <strong className="text-[var(--text-secondary)]">{summary?.blackEstElo || '—'}</strong>
+                  {summary && reviewedMoves.length > 0 ? ` • ACPL ${summary.blackAcpl}` : ''}
                 </div>
               </div>
             </div>
+            {summary && reviewedMoves.length > 0 && (
+              <div className="text-[10px] text-center text-[var(--text-muted)] font-mono-chess -mt-1.5">
+                Lichess Volatility+Harmonic Accuracy •{' '}
+                {summary.eloAnchored ? 'Elo terkalibrasi rating PGN' : 'Elo estimasi unrated (ACPL + Akurasi)'}
+              </div>
+            )}
 
             {/* Advantage Eval Graph */}
             <EvalGraph moves={reviewedMoves} currentPly={currentPly} onSelectPly={onSelectPly} />
@@ -583,6 +691,11 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
               </div>
             </div>
           </>
+        )}
+
+        {/* Explorer & Syzygy Tablebase Tab */}
+        {activeTab === 'explorer' && (
+          <ExplorerTab currentFen={currentFen} onPlayUci={onPlayEngineMove} />
         )}
 
         {/* Fair-Play Tab */}

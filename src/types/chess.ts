@@ -59,6 +59,7 @@ export interface ReviewedMove {
   bestMoveSan: string | null;
   bestMoveUci: string | null;
   rankIndex: number; // 0 = top engine move
+  openingEco?: string;
   openingName?: string;
   comment: string;
   isForcedOrBook: boolean;
@@ -82,12 +83,16 @@ export interface GameMeta {
 export interface GameReviewSummary {
   whiteAccuracy: number;
   blackAccuracy: number;
+  whiteAcpl: number;
+  blackAcpl: number;
   whiteEstElo: number;
   blackEstElo: number;
+  eloAnchored: boolean;
   counts: {
     w: Record<MoveCategoryKey, number>;
     b: Record<MoveCategoryKey, number>;
   };
+  openingEco?: string;
   openingName: string;
 }
 
@@ -104,4 +109,40 @@ export interface ImportedGamePreview {
   pgn: string;
   url: string;
   opening?: string;
+}
+
+export interface ExplorerMoveStat {
+  uci: string;
+  san: string;
+  white: number;
+  draws: number;
+  black: number;
+  averageRating?: number;
+}
+
+export interface ExplorerResponse {
+  white: number;
+  draws: number;
+  black: number;
+  opening?: { eco: string; name: string } | null;
+  moves: ExplorerMoveStat[];
+}
+
+export interface TablebaseMove {
+  uci: string;
+  san: string;
+  category: 'win' | 'maybe-win' | 'cursed-win' | 'draw' | 'blessed-loss' | 'maybe-loss' | 'loss';
+  dtz: number | null;
+  dtm: number | null;
+  zeroing: boolean;
+}
+
+export interface TablebaseResponse {
+  category: 'win' | 'maybe-win' | 'cursed-win' | 'draw' | 'blessed-loss' | 'maybe-loss' | 'loss';
+  dtz: number | null;
+  dtm: number | null;
+  checkmate: boolean;
+  stalemate: boolean;
+  insufficient_material: boolean;
+  moves: TablebaseMove[];
 }

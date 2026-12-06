@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { ChessBoard } from './components/ChessBoard';
 import { EvalBar } from './components/EvalBar';
-import { ReviewPanel } from './components/ReviewPanel';
+import { ReviewPanel, type RetryMistakeState } from './components/ReviewPanel';
 import { ImportModal } from './components/ImportModal';
 import { stockfishService } from './engine/stockfishService';
 import { analyzeFullGame, buildReviewSummary, classifySingleMove } from './services/reviewAnalyzer';
@@ -78,6 +78,7 @@ export function App() {
   const [reviewProgress, setReviewProgress] = useState({ current: 0, total: 0 });
   const [reviewDepth, setReviewDepth] = useState<number>(14);
   const [isAutoPlaying, setIsAutoPlaying] = useState(false);
+  const [retryState, setRetryState] = useState<RetryMistakeState | null>(null);
 
   const reviewAbortRef = useRef<AbortController | null>(null);
   const pendingClassifyRef = useRef<{
@@ -125,6 +126,7 @@ export function App() {
   const selectPlyWithSound = useCallback(
     (ply: number) => {
       setIsAutoPlaying(false);
+      setRetryState(null);
       setCurrentPly(ply);
       playSoundForPly(ply, moves, reviewedMoves);
     },
@@ -151,7 +153,12 @@ export function App() {
       setReviewedMoves((prev) => {
         const next = prev.slice(0, pending.plyIndex);
         next[pending.plyIndex] = reviewed;
-        setReviewSummary(buildReviewSummary(next));
+        setReviewSummary(
+          buildReviewSummary(next, '', '', {
+            whiteElo: meta.whiteElo,
+            blackElo: meta.blackElo,
+          })
+        );
         return next;
       });
     };
@@ -227,7 +234,12 @@ export function App() {
   }, [moves.length, currentPly, selectPlyWithSound]);
 
   const runFullReview = useCallback(
-    async (targetStartFen: string, targetMoves: StoredMove[], depthToUse: number) => {
+    async (
+      targetStartFen: string,
+      targetMoves: StoredMove[],
+      depthToUse: number,
+      eloContext?: { whiteElo?: string; blackElo?: string }
+    ) => {
       if (targetMoves.length === 0) return;
       reviewAbortRef.current?.abort();
       const controller = new AbortController();
@@ -235,6 +247,7 @@ export function App() {
 
       setIsReviewing(true);
       setIsAutoPlaying(false);
+      setRetryState(null);
       setReviewedMoves([]);
       setReviewSummary(null);
       setReviewProgress({ current: 0, total: targetMoves.length + 1 });
@@ -242,6 +255,8 @@ export function App() {
       try {
         const result = await analyzeFullGame(targetStartFen, targetMoves, {
           depth: depthToUse,
+          whiteElo: eloContext?.whiteElo,
+          blackElo: eloContext?.blackElo,
           signal: controller.signal,
           onProgress: (current, total, partialMoves, partialSummary) => {
             setReviewProgress({ current, total });
@@ -274,6 +289,7 @@ export function App() {
     reviewAbortRef.current?.abort();
     stockfishService.stop();
     setIsAutoPlaying(false);
+    setRetryState(null);
     setLiveEval(null);
 
     setStartFen(parsed.startFen);
@@ -295,7 +311,10 @@ export function App() {
 
     if (autoReview && parsed.moves.length > 0) {
       setIsReviewing(true);
-      runFullReview(parsed.startFen, parsed.moves, reviewDepth);
+      runFullReview(parsed.startFen, parsed.moves, reviewDepth, {
+        whiteElo: parsed.meta.whiteElo,
+        blackElo: parsed.meta.blackElo,
+      });
     } else {
       setIsReviewing(false);
     }
@@ -306,6 +325,20 @@ export function App() {
     try {
       const res = chess.move({ from, to, promotion: promotion || 'q' });
       if (!res) return false;
+
+      // Retry Mistake Trainer mode: grade move without mutating game history
+      if (retryState && retryState.status !== 'solved') {
+        const playedUci = `${res.from}${res.to}${res.promotion || ''}`;
+        const bestUci = retryState.move.bestMoveUci;
+        if (bestUci && playedUci === bestUci) {
+          soundManager.playBrilliant();
+          setRetryState({ ...retryState, status: 'solved', triedSan: res.san });
+        } else {
+          soundManager.playBlunder();
+          setRetryState({ ...retryState, status: 'wrong', triedSan: res.san });
+        }
+        return false;
+      }
 
       const evalBefore = liveEval && liveEval.fen === currentFen ? liveEval : null;
       const nextMoves = moves.slice(0, currentPly);
@@ -360,6 +393,7 @@ export function App() {
     reviewAbortRef.current?.abort();
     setIsReviewing(false);
     setIsAutoPlaying(false);
+    setRetryState(null);
     setStartFen(DEFAULT_START_FEN);
     setMoves([]);
     setCurrentPly(0);
@@ -564,10 +598,10 @@ export function App() {
                   fen={currentFen}
                   orientation={orientation}
                   lastMove={lastMove}
-                  lastMoveCategory={currentReviewMove?.category}
+                  lastMoveCategory={retryState ? undefined : currentReviewMove?.category}
                   engineLines={liveEval?.fen === currentFen ? liveEval.lines : []}
-                  showBestArrow={showBestArrow}
-                  showAltArrow={showAltArrow}
+                  showBestArrow={showBestArrow && (!retryState || retryState.status === 'solved')}
+                  showAltArrow={showAltArrow && !retryState}
                   interactive={!isReviewing}
                   onMove={handleManualMove}
                 />
@@ -665,6 +699,7 @@ export function App() {
         {/* Right: Review & Analysis Sidebar */}
         <ReviewPanel
           meta={meta}
+          currentFen={currentFen}
           moves={moves}
           reviewedMoves={reviewedMoves}
           summary={reviewSummary}
@@ -674,13 +709,33 @@ export function App() {
           reviewProgress={reviewProgress}
           reviewDepth={reviewDepth}
           isAutoPlaying={isAutoPlaying}
+          retryState={retryState}
           onReviewDepthChange={setReviewDepth}
-          onStartReview={() => runFullReview(startFen, moves, reviewDepth)}
+          onStartReview={() =>
+            runFullReview(startFen, moves, reviewDepth, {
+              whiteElo: meta.whiteElo,
+              blackElo: meta.blackElo,
+            })
+          }
           onStopReview={handleStopReview}
           onSelectPly={selectPlyWithSound}
           onToggleAutoPlay={() => setIsAutoPlaying((a) => !a)}
           onFlipBoard={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
           onPlayEngineMove={handlePlayEngineMove}
+          onStartRetry={(mv) => {
+            setIsAutoPlaying(false);
+            setRetryState({ ply: mv.ply, move: mv, status: 'asking' });
+            setCurrentPly(Math.max(0, mv.ply - 1));
+          }}
+          onCancelRetry={() => {
+            if (retryState) setCurrentPly(retryState.ply);
+            setRetryState(null);
+          }}
+          onRevealRetrySolution={() => {
+            if (retryState) {
+              setRetryState({ ...retryState, status: 'solved' });
+            }
+          }}
           onCopyPgn={handleCopyPgn}
           onCopyFen={handleCopyFen}
         />

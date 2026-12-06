@@ -1,6 +1,6 @@
 import { Chess } from 'chess.js';
 import { stockfishService } from '../engine/stockfishService';
-import { lookupOpening } from '../data/openings';
+import { ensureEcoBookLoaded, isKnownEcoPosition, lookupOpening } from '../data/openings';
 import { CATEGORY_ORDER } from '../data/categories';
 import type {
   GameReviewSummary,
@@ -39,17 +39,98 @@ export function formatEval(cp: number, mate: number | null): string {
   return `${pawns > 0 ? '+' : ''}${pawns.toFixed(1)}`;
 }
 
-// Chess.com/Lichess win-probability-loss accuracy formula
+// Lichess AccuracyPercent.scala win-probability-loss formula
 export function winLossToAccuracy(winPctLoss: number): number {
   const clamped = Math.max(0, winPctLoss);
-  const acc = 103.1668 * Math.exp(-0.04354 * clamped) - 3.1668;
+  const acc = 103.1668 * Math.exp(-0.04354 * clamped) - 3.1669;
   return Math.max(0, Math.min(100, acc));
 }
 
-function estimateRatingFromAccuracy(accuracy: number, blunders: number): number {
-  const base = 400 + Math.pow(Math.max(0, accuracy) / 100, 1.55) * 2350;
-  const penalty = blunders * 45;
-  return Math.max(400, Math.min(2850, Math.round((base - penalty) / 50) * 50));
+function stdDev(values: number[]): number {
+  if (values.length <= 1) return 0;
+  const mean = values.reduce((s, v) => s + v, 0) / values.length;
+  const variance = values.reduce((s, v) => s + (v - mean) * (v - mean), 0) / values.length;
+  return Math.sqrt(variance);
+}
+
+// Exact Lichess Volatility-Weighted + Harmonic Mean aggregation (lichess-org/lila)
+function computeLichessGameAccuracy(allMoves: ReviewedMove[], color: 'w' | 'b'): number {
+  const playerIndices: number[] = [];
+  for (let i = 0; i < allMoves.length; i++) {
+    if (allMoves[i].color === color) playerIndices.push(i);
+  }
+  if (playerIndices.length === 0) return 0;
+
+  const winSeries: number[] = [allMoves[0].winPctBefore, ...allMoves.map((m) => m.winPctAfter)];
+  const windowSize = Math.max(2, Math.min(8, Math.round(allMoves.length / 10)));
+
+  let weightedSum = 0;
+  let weightTotal = 0;
+  let harmonicDenom = 0;
+
+  for (const idx of playerIndices) {
+    const move = allMoves[idx];
+    const start = Math.max(0, idx - Math.floor(windowSize / 2));
+    const end = Math.min(winSeries.length, start + windowSize);
+    const slice = winSeries.slice(start, end);
+    const volatility = Math.max(0.5, Math.min(12, stdDev(slice)));
+
+    weightedSum += move.accuracy * volatility;
+    weightTotal += volatility;
+    harmonicDenom += 1 / Math.max(1, move.accuracy);
+  }
+
+  const weightedMean = weightTotal > 0 ? weightedSum / weightTotal : 0;
+  const harmonicMean = playerIndices.length / harmonicDenom;
+  const combined = (weightedMean + harmonicMean) / 2;
+
+  return Math.round(Math.max(0, Math.min(100, combined)) * 10) / 10;
+}
+
+function parseNumericElo(raw?: string | number): number | null {
+  if (raw === undefined || raw === null) return null;
+  const n = typeof raw === 'number' ? raw : parseInt(String(raw), 10);
+  return Number.isFinite(n) && n >= 200 && n <= 3500 ? n : null;
+}
+
+// Expected accuracy for a given Elo (empirical Lichess/Chess.com curve)
+function expectedAccuracyForElo(elo: number): number {
+  return 44 + 52 / (1 + Math.exp(-(elo - 1280) / 470));
+}
+
+function estimatePerformanceElo(params: {
+  accuracy: number;
+  acpl: number;
+  blunders: number;
+  mistakes: number;
+  brilliants: number;
+  nonBookCount: number;
+  anchorElo: number | null;
+}): number {
+  const { accuracy, acpl, blunders, mistakes, brilliants, nonBookCount, anchorElo } = params;
+  const confidence = Math.min(1, nonBookCount / 12);
+
+  if (anchorElo !== null) {
+    // Chess.com-style rating-anchored game performance
+    const expAcc = expectedAccuracyForElo(anchorElo);
+    const accDelta = (accuracy - expAcc) * 24;
+    const cplRef = Math.max(10, 120 - (anchorElo - 500) * 0.045);
+    const cplDelta = Math.max(-220, Math.min(220, (cplRef - acpl) * 3.2));
+    const tacticalAdj = brilliants * 45 - blunders * 40 - mistakes * 12;
+
+    const raw = anchorElo + (accDelta * 0.65 + cplDelta * 0.35 + tacticalAdj) * (0.45 + 0.55 * confidence);
+    const clamped = Math.max(300, Math.min(3100, raw));
+    return Math.round(clamped / 50) * 50;
+  }
+
+  // Unrated statistical regression combining Volatility-Weighted Accuracy + ACPL
+  const accCurve = 350 + Math.pow(Math.max(0, Math.min(100, accuracy)) / 100, 1.85) * 2450;
+  const cplCurve = Math.max(400, Math.min(2850, 2950 - Math.log(Math.max(5, acpl) + 4) * 560));
+  const blended = accCurve * 0.58 + cplCurve * 0.42 + brilliants * 45 - blunders * 55 - mistakes * 15;
+
+  // Damp very short games toward 1400 so 5-move games don't jump to 2800
+  const damped = 1400 * (1 - confidence) + blended * confidence;
+  return Math.max(300, Math.min(2950, Math.round(damped / 50) * 50));
 }
 
 function buildCoachComment(
@@ -129,13 +210,12 @@ export function classifySingleMove(
 
   const openingBefore = lookupOpening(mv.fenBefore);
   const openingAfter = lookupOpening(mv.fenAfter);
+  const openingEco = openingAfter?.eco || openingBefore?.eco;
   const openingName = openingAfter?.name || openingBefore?.name;
 
-  // Book move: either explicitly in our ECO book OR early opening theory (ply <= 8) cached in Lichess Cloud Eval
+  // Book move: verified in official 3,865-entry Lichess ECO book OR early cloud-cached theory
   const isBookMove =
-    (plyIndex < 12 &&
-      Boolean(openingBefore && openingBefore.moves.includes(mv.san)) &&
-      winPctLoss <= 4.0) ||
+    (plyIndex < 18 && isKnownEcoPosition(mv.fenAfter) && winPctLoss <= 4.5) ||
     (plyIndex < 8 && evAfter.source === 'cloud' && winPctLoss <= 2.2);
 
   const gap12 =
@@ -227,6 +307,7 @@ export function classifySingleMove(
     bestMoveSan,
     bestMoveUci,
     rankIndex,
+    openingEco,
     openingName,
     comment,
     isForcedOrBook,
@@ -248,6 +329,8 @@ export async function analyzeFullGame(
   }>,
   options: {
     depth?: number;
+    whiteElo?: string;
+    blackElo?: string;
     onProgress?: (
       current: number,
       total: number,
@@ -257,13 +340,17 @@ export async function analyzeFullGame(
     signal?: AbortSignal;
   } = {}
 ): Promise<{ reviewedMoves: ReviewedMove[]; summary: GameReviewSummary; evalsByPly: PositionEval[] }> {
-  const depth = options.depth ?? 13;
+  await ensureEcoBookLoaded();
+
+  const depth = options.depth ?? 14;
   const totalPositions = moves.length + 1;
   const evalsByPly: PositionEval[] = [];
   const reviewedMoves: ReviewedMove[] = [];
   let lastOpeningName = '';
+  let lastOpeningEco = '';
 
-  // Stream classifications live after every single ply
+  const eloContext = { whiteElo: options.whiteElo, blackElo: options.blackElo };
+
   for (let i = 0; i < totalPositions; i++) {
     if (options.signal?.aborted) {
       throw new Error('Analisis dibatalkan.');
@@ -272,30 +359,40 @@ export async function analyzeFullGame(
     const ev = await stockfishService.evaluate(fen, {
       depth,
       multiPv: i < totalPositions - 1 ? 2 : 1,
-      useCloud: i <= 14,
+      useCloud: i <= 16,
     });
     evalsByPly.push(ev);
 
     if (i > 0) {
       const reviewed = classifySingleMove(i - 1, moves[i - 1], evalsByPly[i - 1], ev);
-      if (reviewed.openingName) lastOpeningName = reviewed.openingName;
+      if (reviewed.openingName) {
+        lastOpeningName = reviewed.openingName;
+        if (reviewed.openingEco) lastOpeningEco = reviewed.openingEco;
+      }
       reviewedMoves.push(reviewed);
     }
 
-    const partialSummary = buildReviewSummary(reviewedMoves, lastOpeningName);
+    const partialSummary = buildReviewSummary(
+      reviewedMoves,
+      lastOpeningName,
+      lastOpeningEco,
+      eloContext
+    );
     options.onProgress?.(i + 1, totalPositions, [...reviewedMoves], partialSummary);
   }
 
   return {
     reviewedMoves,
-    summary: buildReviewSummary(reviewedMoves, lastOpeningName),
+    summary: buildReviewSummary(reviewedMoves, lastOpeningName, lastOpeningEco, eloContext),
     evalsByPly,
   };
 }
 
 export function buildReviewSummary(
   reviewedMoves: ReviewedMove[],
-  fallbackOpening = ''
+  fallbackOpening = '',
+  fallbackEco = '',
+  eloContext?: { whiteElo?: string; blackElo?: string }
 ): GameReviewSummary {
   const emptyCounts = (): Record<MoveCategoryKey, number> => {
     const rec = {} as Record<MoveCategoryKey, number>;
@@ -304,29 +401,75 @@ export function buildReviewSummary(
   };
 
   const counts = { w: emptyCounts(), b: emptyCounts() };
-  const wAccs: number[] = [];
-  const bAccs: number[] = [];
   let openingName = fallbackOpening;
+  let openingEco = fallbackEco;
+
+  const wNonBook: ReviewedMove[] = [];
+  const bNonBook: ReviewedMove[] = [];
 
   for (const m of reviewedMoves) {
     counts[m.color][m.category] += 1;
-    if (m.color === 'w') wAccs.push(m.accuracy);
-    else bAccs.push(m.accuracy);
-    if (m.openingName) openingName = m.openingName;
+    if (!m.isForcedOrBook) {
+      if (m.color === 'w') wNonBook.push(m);
+      else bNonBook.push(m);
+    }
+    if (m.openingName) {
+      openingName = m.openingName;
+      if (m.openingEco) openingEco = m.openingEco;
+    }
   }
 
-  const avg = (arr: number[]) =>
-    arr.length === 0 ? 0 : Math.round((arr.reduce((s, v) => s + v, 0) / arr.length) * 10) / 10;
+  const whiteAccuracy = computeLichessGameAccuracy(reviewedMoves, 'w');
+  const blackAccuracy = computeLichessGameAccuracy(reviewedMoves, 'b');
 
-  const whiteAccuracy = avg(wAccs);
-  const blackAccuracy = avg(bAccs);
+  const calcAcpl = (arr: ReviewedMove[]) =>
+    arr.length === 0
+      ? 0
+      : Math.round(arr.reduce((s, m) => s + Math.min(400, m.cpLoss), 0) / arr.length);
+
+  const whiteAcpl = calcAcpl(wNonBook);
+  const blackAcpl = calcAcpl(bNonBook);
+
+  const wRealElo = parseNumericElo(eloContext?.whiteElo);
+  const bRealElo = parseNumericElo(eloContext?.blackElo);
+  const gameAnchor =
+    wRealElo !== null && bRealElo !== null
+      ? Math.round((wRealElo + bRealElo) / 2)
+      : wRealElo ?? bRealElo;
+
+  const hasWhiteMoves = reviewedMoves.some((m) => m.color === 'w');
+  const hasBlackMoves = reviewedMoves.some((m) => m.color === 'b');
 
   return {
     whiteAccuracy,
     blackAccuracy,
-    whiteEstElo: wAccs.length ? estimateRatingFromAccuracy(whiteAccuracy, counts.w.blunder) : 0,
-    blackEstElo: bAccs.length ? estimateRatingFromAccuracy(blackAccuracy, counts.b.blunder) : 0,
+    whiteAcpl,
+    blackAcpl,
+    whiteEstElo: hasWhiteMoves
+      ? estimatePerformanceElo({
+          accuracy: whiteAccuracy,
+          acpl: whiteAcpl,
+          blunders: counts.w.blunder,
+          mistakes: counts.w.mistake + counts.w.miss,
+          brilliants: counts.w.brilliant,
+          nonBookCount: wNonBook.length,
+          anchorElo: gameAnchor,
+        })
+      : 0,
+    blackEstElo: hasBlackMoves
+      ? estimatePerformanceElo({
+          accuracy: blackAccuracy,
+          acpl: blackAcpl,
+          blunders: counts.b.blunder,
+          mistakes: counts.b.mistake + counts.b.miss,
+          brilliants: counts.b.brilliant,
+          nonBookCount: bNonBook.length,
+          anchorElo: gameAnchor,
+        })
+      : 0,
+    eloAnchored: gameAnchor !== null,
     counts,
+    openingEco: openingEco || undefined,
     openingName: openingName || 'Standard Game',
   };
 }
@@ -348,7 +491,7 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
   const filtered = targetMoves.filter((m) => m.isForcedOrBook);
   const tested = targetMoves.filter((m) => !m.isForcedOrBook);
 
-  const avgAccuracy = targetMoves.reduce((s, m) => s + m.accuracy, 0) / targetMoves.length;
+  const avgAccuracy = computeLichessGameAccuracy(reviewedMoves, targetColor);
   const avgCpl = tested.length
     ? Math.round(tested.reduce((s, m) => s + Math.min(400, m.cpLoss), 0) / tested.length)
     : 0;
@@ -361,7 +504,6 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
   for (const m of tested) {
     const w = m.complexityWeight || 1;
     totalWeight += w;
-    // Only count strict TOP-1 exact Stockfish matches on non-trivial moves
     if (m.rankIndex === 0 && m.cpLoss <= 5) {
       exactTop1Weight += w;
     }
@@ -371,21 +513,18 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
 
   const engineMatchPct = totalWeight > 0 ? (exactTop1Weight / totalWeight) * 100 : 0;
 
-  // Require at least 12 non-book, non-forced moves to avoid short-game false positives
   if (tested.length < 12) {
     return {
       testedCount: tested.length,
       filteredCount: filtered.length,
       engineMatchPct: Math.round(engineMatchPct),
-      avgAccuracy: Math.round(avgAccuracy * 10) / 10,
+      avgAccuracy,
       avgCpl,
       suspicionScore: 0,
       verdict: 'waiting' as const,
     };
   }
 
-  // Strict statistical calibration:
-  // Normal strong humans (85-92% acc, ACPL 20-35, Top-1 45-60%) should stay low (5-35%)
   const cplSignal = avgCpl <= 10 ? 100 : avgCpl <= 18 ? 72 : avgCpl <= 26 ? 38 : avgCpl <= 38 ? 14 : 0;
   const matchSignal =
     engineMatchPct >= 82
@@ -407,7 +546,6 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
       sampleConfidence
   );
 
-  // Hard human cap if player made clear human errors or has high ACPL
   if (blunderCount >= 1 || avgCpl > 35) {
     score = Math.min(score, 22);
   }
@@ -424,7 +562,7 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
     testedCount: tested.length,
     filteredCount: filtered.length,
     engineMatchPct: Math.round(engineMatchPct),
-    avgAccuracy: Math.round(avgAccuracy * 10) / 10,
+    avgAccuracy,
     avgCpl,
     suspicionScore: score,
     verdict,
