@@ -188,8 +188,10 @@ class StockfishService {
       }
 
       const pvUci = pvMatch[1].trim().split(/\s+/);
-      const pvSan = uciLineToSan(job.fen, pvUci);
       if (pvUci.length === 0) return;
+      const pvSan = uciLineToSan(job.fen, pvUci);
+      // Discard stale info lines from a previous FEN (illegal on job.fen)
+      if (pvSan.length === 0) return;
 
       this.lineMap.set(multipv, {
         multipv,
@@ -199,7 +201,7 @@ class StockfishService {
         pvUci,
         pvSan,
         bestMoveUci: pvUci[0],
-        bestMoveSan: pvSan[0] || pvUci[0],
+        bestMoveSan: pvSan[0],
       });
 
       if (job.onUpdate && multipv <= 2 && depth >= 1) {
@@ -208,19 +210,23 @@ class StockfishService {
     } else if (line.startsWith('bestmove ')) {
       const bmParts = line.trim().split(/\s+/);
       const bmUci = bmParts[1];
-      // Fallback: if Stockfish returned bestmove before emitting an info pv line (e.g. forced/fast move), synthesize line 1 from bestmove
-      if (this.lineMap.size === 0 && bmUci && bmUci !== '(none)' && bmUci.length >= 4) {
-        const pvSan = uciLineToSan(job.fen, [bmUci]);
-        if (pvSan.length > 0) {
+
+      // Discard stale bestmove from a previous position if it is illegal on job.fen
+      if (bmUci && bmUci !== '(none)' && bmUci.length >= 4) {
+        const bmSan = uciLineToSan(job.fen, [bmUci]);
+        if (bmSan.length === 0) {
+          return;
+        }
+        if (this.lineMap.size === 0) {
           this.lineMap.set(1, {
             multipv: 1,
             depth: 1,
             cp: 0,
             mate: null,
             pvUci: [bmUci],
-            pvSan,
+            pvSan: bmSan,
             bestMoveUci: bmUci,
-            bestMoveSan: pvSan[0],
+            bestMoveSan: bmSan[0],
           });
         }
       }
