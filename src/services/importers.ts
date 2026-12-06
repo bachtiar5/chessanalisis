@@ -174,18 +174,23 @@ export async function parseUniversalInput(
     throw new Error('Input kosong. Paste PGN, FEN, atau link Lichess.');
   }
 
-  // Detect Lichess game URL
-  const lichessMatch = trimmed.match(/lichess\.org\/([a-zA-Z0-9]{8,12})/);
-  if (lichessMatch) {
-    const pgn = await fetchLichessGameById(lichessMatch[1]);
-    return parseUniversalInput(pgn, 'lichess', `https://lichess.org/${lichessMatch[1].slice(0, 8)}`);
-  }
+  // Only treat input as a standalone URL when it is a single-line link (not a full PGN with [Site]/[Link] headers)
+  const isStandaloneUrl = !trimmed.includes('\n') && !trimmed.includes('[') && !/\s/.test(trimmed);
 
-  // Detect Chess.com game URL (Chess.com has no public single-game-by-ID endpoint without CORS/auth)
-  if (/chess\.com\/(game|analysis\/game)\//i.test(trimmed)) {
-    throw new Error(
-      'Chess.com tidak membuka API publik per-link game langsung. Gunakan tab "Chess.com" dengan username kamu, atau klik Share -> Copy PGN di Chess.com lalu paste di sini.'
-    );
+  // Detect standalone Lichess game URL
+  if (isStandaloneUrl) {
+    const lichessMatch = trimmed.match(/lichess\.org\/([a-zA-Z0-9]{8,12})/);
+    if (lichessMatch) {
+      const pgn = await fetchLichessGameById(lichessMatch[1]);
+      return parseUniversalInput(pgn, 'lichess', `https://lichess.org/${lichessMatch[1].slice(0, 8)}`);
+    }
+
+    // Detect standalone Chess.com game URL
+    if (/chess\.com\/(game|analysis\/game)\//i.test(trimmed)) {
+      throw new Error(
+        'Chess.com tidak membuka API publik per-link game langsung. Gunakan tab "Chess.com" dengan username kamu, atau klik Share -> Copy PGN di Chess.com lalu paste di sini.'
+      );
+    }
   }
 
   // Detect FEN
