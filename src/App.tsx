@@ -37,6 +37,7 @@ import type {
 } from './types/chess';
 
 const DEFAULT_START_FEN = new Chess().fen();
+const APP_VERSION = 'v2.1.0';
 
 interface StoredMove {
   from: string;
@@ -687,9 +688,9 @@ export function App() {
         {/* Left: Board Stage */}
         <section className="flex flex-col items-center w-full">
           <div className="w-full max-w-[610px] space-y-2.5">
-            {/* Opening & Position HUD Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-[8px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px]">
-              <div className="flex items-center gap-2 min-w-0">
+            {/* Opening & Position HUD Bar — fixed single-line height so board & Undo never shift */}
+            <div className="h-9 flex flex-nowrap items-center justify-between gap-2 px-2.5 rounded-[8px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px] overflow-hidden">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
                 <BookOpen className="w-3.5 h-3.5 text-[var(--accent-green)] shrink-0" />
                 {currentOpening?.eco && (
                   <span className="font-mono-chess font-bold px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--accent-green)] shrink-0">
@@ -700,27 +701,31 @@ export function App() {
                   {currentOpening?.name || 'Posisi Awal / Bebas'}
                 </span>
               </div>
-              <div className="flex items-center gap-2 shrink-0 font-mono-chess">
-                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+              <div className="flex items-center gap-1.5 shrink-0 font-mono-chess">
+                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-muted)] hidden sm:inline">
                   {gamePhase}
                 </span>
-                <span className="text-[var(--text-secondary)]">
-                  {sideToMove === 'w' ? 'Giliran Putih' : 'Giliran Hitam'}
+                <span className="text-[var(--text-secondary)] hidden sm:inline">
+                  {sideToMove === 'w' ? 'Putih' : 'Hitam'}
                 </span>
-                {activeEngineLines[0] && !retryState && (
+                {activeEngineLines[0] && !retryState ? (
                   <button
                     onClick={() => handlePlayEngineMove(activeEngineLines[0].bestMoveUci)}
-                    className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] text-[var(--accent-green)] font-bold cursor-pointer"
+                    className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] text-[var(--accent-green)] font-bold cursor-pointer whitespace-nowrap"
                     title="Klik untuk menjalankan rekomendasi terbaik Stockfish"
                   >
                     Best: {activeEngineLines[0].bestMoveSan} ({formatEval(activeEngineLines[0].cp, activeEngineLines[0].mate)})
                   </button>
+                ) : (
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-muted)] whitespace-nowrap">
+                    {retryState ? 'Mode Latihan' : 'Menghitung...'}
+                  </span>
                 )}
               </div>
             </div>
 
-            {/* Top Player Bar */}
-            <div className="flex items-center justify-between px-2 py-1.5 rounded-[8px] bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs">
+            {/* Top Player Bar — fixed h-9 */}
+            <div className="h-9 flex items-center justify-between px-2 rounded-[8px] bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span
                   className="w-5 h-5 rounded-[5px] border border-[var(--border-strong)] shrink-0 flex items-center justify-center text-[11px] font-bold"
@@ -769,8 +774,8 @@ export function App() {
               </div>
             </div>
 
-            {/* Bottom Player Bar */}
-            <div className="flex items-center justify-between px-2 py-1.5 rounded-[8px] bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs">
+            {/* Bottom Player Bar — fixed h-9 */}
+            <div className="h-9 flex items-center justify-between px-2 rounded-[8px] bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span
                   className="w-5 h-5 rounded-[5px] border border-[var(--border-strong)] shrink-0 flex items-center justify-center text-[11px] font-bold"
@@ -908,6 +913,18 @@ export function App() {
         onClose={() => setImportOpen(false)}
         onLoadGame={handleLoadGame}
       />
+
+      {/* Fixed Bottom-Left Version Badge */}
+      <div
+        className="fixed bottom-2.5 left-3 px-2 py-1 rounded-[6px] font-mono-chess text-[10px] font-semibold border border-[var(--border-subtle)] select-none pointer-events-none"
+        style={{
+          zIndex: 'var(--z-sticky)',
+          backgroundColor: 'var(--bg-panel)',
+          color: 'var(--text-muted)',
+        }}
+      >
+        CheckReview {APP_VERSION}
+      </div>
     </div>
   );
 }

@@ -128,9 +128,19 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
   const [fairPlayTarget, setFairPlayTarget] = useState<PieceColor>('b');
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const activeMoveRef = useRef<HTMLButtonElement>(null);
+  const moveListRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    activeMoveRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    const container = moveListRef.current;
+    const activeEl = activeMoveRef.current;
+    if (!container || !activeEl) return;
+    const top = activeEl.offsetTop;
+    const bottom = top + activeEl.offsetHeight;
+    if (top < container.scrollTop) {
+      container.scrollTop = top - 8;
+    } else if (bottom > container.scrollTop + container.clientHeight) {
+      container.scrollTop = bottom - container.clientHeight + 8;
+    }
   }, [currentPly, activeTab]);
 
   const currentReviewedMove = currentPly > 0 ? reviewedMoves[currentPly - 1] ?? null : null;
@@ -168,7 +178,7 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
     reviewProgress.total > 0 ? Math.round((reviewProgress.current / reviewProgress.total) * 100) : 0;
 
   return (
-    <aside className="chess-surface flex flex-col h-full lg:max-h-[calc(100vh-5.5rem)] overflow-hidden">
+    <aside className="chess-surface flex flex-col lg:h-[calc(100vh-5.5rem)] overflow-hidden">
       {/* Top Tabs */}
       <div
         className="grid grid-cols-4 border-b border-[var(--border-subtle)]"
@@ -271,57 +281,59 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
               </div>
             )}
 
-            {/* Chess.com Coach Avatar + Speech Bubble */}
+            {/* Chess.com Coach Avatar + Fixed-Height Speech Bubble (prevents buttons below from jumping) */}
             <div className="flex items-start gap-3">
               <CoachAvatar moodColor={currentCat?.bg} />
               <div
                 key={`coach-${currentPly}-${currentReviewedMove?.category ?? 'idle'}`}
-                className="coach-enter chess-elevated p-3 flex-1 min-w-0 relative"
+                className="coach-enter chess-elevated p-3 flex-1 min-w-0 h-[132px] flex flex-col justify-between overflow-hidden"
               >
                 {currentReviewedMove && currentCat ? (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className="w-6 h-6 rounded-full flex items-center justify-center shrink-0"
-                          style={{
-                            backgroundColor: currentCat.bg,
-                            color: currentCat.fg,
-                            boxShadow: `0 2px 0 ${currentCat.bgDark}`,
-                          }}
-                        >
+                  <>
+                    <div className="space-y-1.5 overflow-y-auto pr-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
                           <span
-                            className="w-3.5 h-3.5 block"
-                            dangerouslySetInnerHTML={{ __html: currentCat.svgIcon }}
-                          />
-                        </span>
-                        <div className="min-w-0">
-                          <div className="font-bold text-sm text-[var(--text-primary)] truncate leading-tight">
-                            {currentReviewedMove.san}{' '}
-                            <span style={{ color: currentCat.textColor }}>{currentCat.label}</span>
-                          </div>
-                          {currentReviewedMove.coachTag && (
-                            <div className="text-[10px] font-semibold text-[var(--text-muted)] truncate">
-                              {currentReviewedMove.coachTag} • Coach {REVIEWER_PROFILES[reviewerElo].shortLabel}
+                            className="w-6 h-6 rounded-full flex items-center justify-center shrink-0"
+                            style={{
+                              backgroundColor: currentCat.bg,
+                              color: currentCat.fg,
+                              boxShadow: `0 2px 0 ${currentCat.bgDark}`,
+                            }}
+                          >
+                            <span
+                              className="w-3.5 h-3.5 block"
+                              dangerouslySetInnerHTML={{ __html: currentCat.svgIcon }}
+                            />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="font-bold text-sm text-[var(--text-primary)] truncate leading-tight">
+                              {currentReviewedMove.san}{' '}
+                              <span style={{ color: currentCat.textColor }}>{currentCat.label}</span>
                             </div>
-                          )}
+                            {currentReviewedMove.coachTag && (
+                              <div className="text-[10px] font-semibold text-[var(--text-muted)] truncate">
+                                {currentReviewedMove.coachTag} • Coach {REVIEWER_PROFILES[reviewerElo].shortLabel}
+                              </div>
+                            )}
+                          </div>
                         </div>
+                        <span className="font-mono-chess text-[11px] font-bold px-2 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-secondary)] shrink-0">
+                          {formatEval(currentReviewedMove.evalAfterCp, currentReviewedMove.mateAfter)}
+                        </span>
                       </div>
-                      <span className="font-mono-chess text-[11px] font-bold px-2 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-secondary)] shrink-0">
-                        {formatEval(currentReviewedMove.evalAfterCp, currentReviewedMove.mateAfter)}
-                      </span>
+                      <p className="text-xs leading-snug text-[var(--text-secondary)]">
+                        {currentReviewedMove.comment}
+                      </p>
                     </div>
-                    <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                      {currentReviewedMove.comment}
-                    </p>
                     {currentReviewedMove.bestMoveUci &&
                       currentReviewedMove.bestMoveSan &&
                       currentReviewedMove.bestMoveSan !== currentReviewedMove.san &&
                       ['inaccuracy', 'mistake', 'miss', 'blunder'].includes(
                         currentReviewedMove.category
                       ) && (
-                        <div className="pt-1.5 flex items-center justify-between gap-2 text-xs border-t border-[var(--border-subtle)]">
-                          <span className="text-[var(--text-muted)]">
+                        <div className="pt-1.5 mt-1 flex items-center justify-between gap-2 text-xs border-t border-[var(--border-subtle)] shrink-0">
+                          <span className="text-[var(--text-muted)] truncate">
                             Terbaik:{' '}
                             <strong className="font-mono-chess text-[var(--accent-green)]">
                               {currentReviewedMove.bestMoveSan}
@@ -332,7 +344,7 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                           </span>
                           <button
                             onClick={() => onStartRetry(currentReviewedMove)}
-                            className="px-2 py-1 rounded-[6px] text-[11px] font-bold chess-btn-secondary flex items-center gap-1 cursor-pointer shrink-0"
+                            className="px-2 py-0.5 rounded-[6px] text-[11px] font-bold chess-btn-secondary flex items-center gap-1 cursor-pointer shrink-0"
                             style={{ color: 'var(--accent-green)' }}
                             title="Latih ulang posisi ini tanpa bantuan panah engine"
                           >
@@ -341,7 +353,7 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                           </button>
                         </div>
                       )}
-                  </div>
+                  </>
                 ) : (
                   <div className="space-y-1">
                     <div className="text-xs font-bold text-[var(--text-primary)]">
@@ -682,7 +694,7 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                 </div>
               </div>
 
-              <div className="max-h-72 overflow-y-auto divide-y divide-[var(--border-subtle)]">
+              <div ref={moveListRef} className="max-h-72 overflow-y-auto divide-y divide-[var(--border-subtle)]">
                 {movePairs.length === 0 ? (
                   <div className="py-10 text-center text-xs text-[var(--text-muted)]">
                     Belum ada langkah.
