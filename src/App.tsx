@@ -1,0 +1,698 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Chess } from 'chess.js';
+import {
+  Download,
+  Palette,
+  RotateCcw,
+  Undo2,
+  Volume2,
+  VolumeX,
+  Wand2,
+} from 'lucide-react';
+import { ChessBoard } from './components/ChessBoard';
+import { EvalBar } from './components/EvalBar';
+import { ReviewPanel } from './components/ReviewPanel';
+import { ImportModal } from './components/ImportModal';
+import { stockfishService } from './engine/stockfishService';
+import { analyzeFullGame, buildReviewSummary, classifySingleMove } from './services/reviewAnalyzer';
+import { soundManager } from './utils/sounds';
+import type { ParsedGameResult } from './services/importers';
+import type {
+  BoardThemeId,
+  GameMeta,
+  GameReviewSummary,
+  PieceColor,
+  PositionEval,
+  ReviewedMove,
+} from './types/chess';
+
+const DEFAULT_START_FEN = new Chess().fen();
+
+interface StoredMove {
+  from: string;
+  to: string;
+  promotion?: string;
+  san: string;
+  uci: string;
+  color: PieceColor;
+  fenBefore: string;
+  fenAfter: string;
+}
+
+function getMaterialDiff(fen: string): { whiteAdvantage: number } {
+  const chess = new Chess(fen);
+  const val: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+  let diff = 0;
+  for (const row of chess.board()) {
+    for (const sq of row) {
+      if (!sq) continue;
+      diff += sq.color === 'w' ? val[sq.type] : -val[sq.type];
+    }
+  }
+  return { whiteAdvantage: diff };
+}
+
+export function App() {
+  const [startFen, setStartFen] = useState<string>(DEFAULT_START_FEN);
+  const [moves, setMoves] = useState<StoredMove[]>([]);
+  const [currentPly, setCurrentPly] = useState<number>(0);
+  const [orientation, setOrientation] = useState<PieceColor>('w');
+  const [boardTheme, setBoardTheme] = useState<BoardThemeId>('classic');
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+
+  const [meta, setMeta] = useState<GameMeta>({
+    whiteName: 'Putih',
+    blackName: 'Hitam',
+    result: '*',
+    source: 'manual',
+  });
+
+  const [showBestArrow, setShowBestArrow] = useState(true);
+  const [showAltArrow, setShowAltArrow] = useState(true);
+  const [importOpen, setImportOpen] = useState(false);
+
+  const [liveEval, setLiveEval] = useState<PositionEval | null>(null);
+  const [reviewedMoves, setReviewedMoves] = useState<ReviewedMove[]>([]);
+  const [reviewSummary, setReviewSummary] = useState<GameReviewSummary | null>(null);
+  const [isReviewing, setIsReviewing] = useState(false);
+  const [reviewProgress, setReviewProgress] = useState({ current: 0, total: 0 });
+  const [reviewDepth, setReviewDepth] = useState<number>(14);
+  const [isAutoPlaying, setIsAutoPlaying] = useState(false);
+
+  const reviewAbortRef = useRef<AbortController | null>(null);
+  const pendingClassifyRef = useRef<{
+    plyIndex: number;
+    move: StoredMove;
+    evalBefore: PositionEval;
+  } | null>(null);
+
+  const currentFen = useMemo(() => {
+    if (currentPly === 0) return startFen;
+    return moves[currentPly - 1]?.fenAfter ?? startFen;
+  }, [startFen, moves, currentPly]);
+
+  const lastMove = useMemo(() => {
+    if (currentPly === 0) return null;
+    const m = moves[currentPly - 1];
+    return m ? { from: m.from, to: m.to, ply: currentPly } : null;
+  }, [moves, currentPly]);
+
+  const currentReviewMove = currentPly > 0 ? reviewedMoves[currentPly - 1] ?? null : null;
+  const material = useMemo(() => getMaterialDiff(currentFen), [currentFen]);
+
+  const playSoundForPly = useCallback(
+    (ply: number, targetMoves: StoredMove[], targetReviewed: ReviewedMove[]) => {
+      if (!soundEnabled || ply <= 0) return;
+      const mv = targetMoves[ply - 1];
+      if (!mv) return;
+      const rev = targetReviewed[ply - 1];
+
+      if (rev?.category === 'brilliant') {
+        soundManager.playBrilliant();
+      } else if (rev?.category === 'blunder') {
+        soundManager.playBlunder();
+      } else if (mv.san.includes('+') || mv.san.includes('#')) {
+        soundManager.playCheck();
+      } else if (mv.san.includes('x')) {
+        soundManager.playCapture();
+      } else {
+        soundManager.playMove();
+      }
+    },
+    [soundEnabled]
+  );
+
+  const selectPlyWithSound = useCallback(
+    (ply: number) => {
+      setIsAutoPlaying(false);
+      setCurrentPly(ply);
+      playSoundForPly(ply, moves, reviewedMoves);
+    },
+    [moves, reviewedMoves, playSoundForPly]
+  );
+
+  // Sync sound manager toggle
+  useEffect(() => {
+    soundManager.enabled = soundEnabled;
+  }, [soundEnabled]);
+
+  // Run live Stockfish 19 evaluation whenever the displayed position changes
+  useEffect(() => {
+    if (isReviewing) return;
+    let cancelled = false;
+    setLiveEval(null);
+
+    const tryLiveClassify = (ev: PositionEval) => {
+      const pending = pendingClassifyRef.current;
+      if (!pending || pending.move.fenAfter !== ev.fen) return;
+      if (ev.depth < 8 && ev.source !== 'cloud' && ev.lines.length > 0) return;
+
+      const reviewed = classifySingleMove(pending.plyIndex, pending.move, pending.evalBefore, ev);
+      setReviewedMoves((prev) => {
+        const next = prev.slice(0, pending.plyIndex);
+        next[pending.plyIndex] = reviewed;
+        setReviewSummary(buildReviewSummary(next));
+        return next;
+      });
+    };
+
+    stockfishService
+      .evaluate(currentFen, {
+        depth: 15,
+        multiPv: 3,
+        useCloud: false,
+        onUpdate: (ev) => {
+          if (cancelled || ev.fen !== currentFen) return;
+          setLiveEval(ev);
+          tryLiveClassify(ev);
+        },
+      })
+      .then((ev) => {
+        if (cancelled || ev.fen !== currentFen) return;
+        setLiveEval(ev);
+        tryLiveClassify(ev);
+        if (pendingClassifyRef.current?.move.fenAfter === ev.fen) {
+          pendingClassifyRef.current = null;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentFen, currentPly, isReviewing]);
+
+  // Auto-play timer
+  useEffect(() => {
+    if (!isAutoPlaying) return;
+    if (currentPly >= moves.length) {
+      setIsAutoPlaying(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const next = Math.min(moves.length, currentPly + 1);
+      setCurrentPly(next);
+      playSoundForPly(next, moves, reviewedMoves);
+    }, 850);
+    return () => window.clearTimeout(timer);
+  }, [isAutoPlaying, currentPly, moves, reviewedMoves, playSoundForPly]);
+
+  // Keyboard navigation
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        selectPlyWithSound(Math.max(0, currentPly - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        selectPlyWithSound(Math.min(moves.length, currentPly + 1));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        selectPlyWithSound(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        selectPlyWithSound(moves.length);
+      } else if (e.key === 'f' || e.key === 'F') {
+        setOrientation((o) => (o === 'w' ? 'b' : 'w'));
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        if (moves.length > 0) setIsAutoPlaying((a) => !a);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [moves.length, currentPly, selectPlyWithSound]);
+
+  const runFullReview = useCallback(
+    async (targetStartFen: string, targetMoves: StoredMove[], depthToUse: number) => {
+      if (targetMoves.length === 0) return;
+      reviewAbortRef.current?.abort();
+      const controller = new AbortController();
+      reviewAbortRef.current = controller;
+
+      setIsReviewing(true);
+      setIsAutoPlaying(false);
+      setReviewedMoves([]);
+      setReviewSummary(null);
+      setReviewProgress({ current: 0, total: targetMoves.length + 1 });
+
+      try {
+        const result = await analyzeFullGame(targetStartFen, targetMoves, {
+          depth: depthToUse,
+          signal: controller.signal,
+          onProgress: (current, total, partialMoves, partialSummary) => {
+            setReviewProgress({ current, total });
+            setReviewedMoves(partialMoves);
+            setReviewSummary(partialSummary);
+          },
+        });
+        setReviewedMoves(result.reviewedMoves);
+        setReviewSummary(result.summary);
+        setMeta((prev) => ({
+          ...prev,
+          opening: prev.opening || result.summary.openingName,
+        }));
+      } catch {
+        // Cancelled by user
+      } finally {
+        setIsReviewing(false);
+      }
+    },
+    []
+  );
+
+  const handleStopReview = () => {
+    reviewAbortRef.current?.abort();
+    stockfishService.stop();
+    setIsReviewing(false);
+  };
+
+  const handleLoadGame = (parsed: ParsedGameResult, autoReview: boolean, searchedUser?: string) => {
+    reviewAbortRef.current?.abort();
+    stockfishService.stop();
+    setIsAutoPlaying(false);
+    setLiveEval(null);
+
+    setStartFen(parsed.startFen);
+    setMoves(parsed.moves);
+    setMeta(parsed.meta);
+    setReviewedMoves([]);
+    setReviewSummary(null);
+    setCurrentPly(parsed.moves.length);
+
+    // Auto-orient board to the searched Chess.com / Lichess player's side
+    if (searchedUser) {
+      const lower = searchedUser.toLowerCase();
+      if (parsed.meta.blackName.toLowerCase() === lower) {
+        setOrientation('b');
+      } else if (parsed.meta.whiteName.toLowerCase() === lower) {
+        setOrientation('w');
+      }
+    }
+
+    if (autoReview && parsed.moves.length > 0) {
+      setIsReviewing(true);
+      runFullReview(parsed.startFen, parsed.moves, reviewDepth);
+    } else {
+      setIsReviewing(false);
+    }
+  };
+
+  const handleManualMove = (from: string, to: string, promotion?: string): boolean => {
+    const chess = new Chess(currentFen);
+    try {
+      const res = chess.move({ from, to, promotion: promotion || 'q' });
+      if (!res) return false;
+
+      const evalBefore = liveEval && liveEval.fen === currentFen ? liveEval : null;
+      const nextMoves = moves.slice(0, currentPly);
+      const newEntry: StoredMove = {
+        from: res.from,
+        to: res.to,
+        promotion: res.promotion,
+        san: res.san,
+        uci: `${res.from}${res.to}${res.promotion || ''}`,
+        color: res.color,
+        fenBefore: currentFen,
+        fenAfter: chess.fen(),
+      };
+
+      if (evalBefore) {
+        pendingClassifyRef.current = {
+          plyIndex: currentPly,
+          move: newEntry,
+          evalBefore,
+        };
+      } else {
+        pendingClassifyRef.current = null;
+      }
+
+      const updated = [...nextMoves, newEntry];
+      setMoves(updated);
+      setCurrentPly(updated.length);
+      setReviewedMoves((prev) => prev.slice(0, currentPly));
+      setReviewSummary(null);
+      playSoundForPly(updated.length, updated, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const handlePlayEngineMove = (uci: string) => {
+    if (!uci || uci.length < 4) return;
+    handleManualMove(uci.slice(0, 2), uci.slice(2, 4), uci[4]);
+  };
+
+  const handleUndo = () => {
+    if (currentPly === 0) return;
+    const truncated = moves.slice(0, currentPly - 1);
+    setMoves(truncated);
+    setCurrentPly(truncated.length);
+    setReviewedMoves((prev) => prev.slice(0, truncated.length));
+    setReviewSummary(null);
+  };
+
+  const handleReset = () => {
+    reviewAbortRef.current?.abort();
+    setIsReviewing(false);
+    setIsAutoPlaying(false);
+    setStartFen(DEFAULT_START_FEN);
+    setMoves([]);
+    setCurrentPly(0);
+    setReviewedMoves([]);
+    setReviewSummary(null);
+    setMeta({
+      whiteName: 'Putih',
+      blackName: 'Hitam',
+      result: '*',
+      source: 'manual',
+    });
+  };
+
+  const handleCopyPgn = () => {
+    const chess = new Chess(startFen);
+    for (const m of moves) {
+      chess.move({ from: m.from, to: m.to, promotion: m.promotion });
+    }
+    navigator.clipboard?.writeText(chess.pgn());
+  };
+
+  const handleCopyFen = () => {
+    navigator.clipboard?.writeText(currentFen);
+  };
+
+  const displayedCp = currentReviewMove ? currentReviewMove.evalAfterCp : liveEval?.cp ?? 0;
+  const displayedMate = currentReviewMove ? currentReviewMove.mateAfter : liveEval?.mate ?? null;
+
+  const topPlayer =
+    orientation === 'w'
+      ? {
+          name: meta.blackName,
+          elo: meta.blackElo,
+          color: 'b' as PieceColor,
+          adv: material.whiteAdvantage < 0 ? Math.abs(material.whiteAdvantage) : 0,
+        }
+      : {
+          name: meta.whiteName,
+          elo: meta.whiteElo,
+          color: 'w' as PieceColor,
+          adv: material.whiteAdvantage > 0 ? material.whiteAdvantage : 0,
+        };
+
+  const bottomPlayer =
+    orientation === 'w'
+      ? {
+          name: meta.whiteName,
+          elo: meta.whiteElo,
+          color: 'w' as PieceColor,
+          adv: material.whiteAdvantage > 0 ? material.whiteAdvantage : 0,
+        }
+      : {
+          name: meta.blackName,
+          elo: meta.blackElo,
+          color: 'b' as PieceColor,
+          adv: material.whiteAdvantage < 0 ? Math.abs(material.whiteAdvantage) : 0,
+        };
+
+  return (
+    <div data-board-theme={boardTheme} className="min-h-screen flex flex-col">
+      {/* Top Bar */}
+      <header
+        className="border-b border-[var(--border-subtle)] sticky top-0"
+        style={{
+          zIndex: 'var(--z-sticky)',
+          backgroundColor: 'var(--bg-panel)',
+          boxShadow: '0 4px 16px oklch(0.08 0.005 85 / 0.35)',
+        }}
+      >
+        <div className="max-w-[1280px] mx-auto px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div
+              className="w-9 h-9 rounded-[8px] flex items-center justify-center font-extrabold text-base"
+              style={{
+                backgroundColor: 'var(--accent-green)',
+                color: 'var(--accent-green-ink)',
+                boxShadow: 'inset 0 1px 0 oklch(1 0 0 / 0.25), 0 3px 0 var(--accent-green-dark)',
+              }}
+            >
+              ♞
+            </div>
+            <div className="leading-tight">
+              <div className="flex items-center gap-2">
+                <h1 className="text-sm font-extrabold tracking-tight text-[var(--text-primary)]">
+                  CheckReview
+                </h1>
+                <span
+                  className="text-[10px] font-mono-chess font-bold px-1.5 py-0.5 rounded"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    color: 'var(--accent-green)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  Stockfish 19 NNUE
+                </span>
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Gratis • Client-side WASM • Chess.com / Lichess / PGN / FEN
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Sound Toggle */}
+            <button
+              onClick={() => setSoundEnabled((s) => !s)}
+              className="p-2 rounded-[8px] chess-btn-secondary cursor-pointer"
+              title={soundEnabled ? 'Matikan Suara Papan' : 'Nyalakan Suara Papan'}
+            >
+              {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            </button>
+
+            {/* Board Theme Switcher */}
+            <div
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] border border-[var(--border-subtle)] text-xs"
+              style={{ backgroundColor: 'var(--bg-canvas)' }}
+            >
+              <Palette className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+              <select
+                value={boardTheme}
+                onChange={(e) => setBoardTheme(e.target.value as BoardThemeId)}
+                className="bg-transparent text-xs font-semibold text-[var(--text-secondary)] focus:outline-none cursor-pointer"
+              >
+                <option value="classic" className="bg-[#262421]">
+                  Papan Hijau (Chess.com)
+                </option>
+                <option value="wood" className="bg-[#262421]">
+                  Kayu Turnamen
+                </option>
+                <option value="slate" className="bg-[#262421]">
+                  Biru Slate
+                </option>
+                <option value="walnut" className="bg-[#262421]">
+                  Walnut Gelap
+                </option>
+              </select>
+            </div>
+
+            <button
+              onClick={() => setImportOpen(true)}
+              className="chess-btn-primary px-3.5 py-1.5 rounded-[8px] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Import Game
+            </button>
+
+            <button
+              onClick={handleReset}
+              className="px-3 py-1.5 rounded-[8px] text-xs font-semibold chess-btn-secondary flex items-center gap-1.5 cursor-pointer"
+              title="Mulai Papan Baru"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Workspace */}
+      <main className="max-w-[1280px] w-full mx-auto px-3 sm:px-5 py-4 flex-1 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_405px] gap-5 items-start">
+        {/* Left: Board Stage */}
+        <section className="flex flex-col items-center w-full">
+          <div className="w-full max-w-[610px] space-y-2.5">
+            {/* Top Player Bar */}
+            <div className="flex items-center justify-between px-2 py-1.5 rounded-[8px] bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className="w-5 h-5 rounded-[5px] border border-[var(--border-strong)] shrink-0 flex items-center justify-center text-[11px] font-bold"
+                  style={{
+                    backgroundColor:
+                      topPlayer.color === 'w' ? 'oklch(0.95 0.004 85)' : 'oklch(0.18 0.005 85)',
+                    color: topPlayer.color === 'w' ? 'oklch(0.18 0.005 85)' : 'oklch(0.95 0.004 85)',
+                  }}
+                >
+                  ♚
+                </span>
+                <span className="font-bold text-[var(--text-primary)] truncate">
+                  {topPlayer.name}
+                </span>
+                {topPlayer.elo && (
+                  <span className="font-mono-chess text-[var(--text-muted)]">({topPlayer.elo})</span>
+                )}
+                {topPlayer.adv > 0 && (
+                  <span className="font-mono-chess text-[11px] font-bold px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] text-[var(--accent-green)]">
+                    +{topPlayer.adv}
+                  </span>
+                )}
+              </div>
+              {meta.result !== '*' && (
+                <span className="font-mono-chess text-[11px] font-bold px-2 py-0.5 rounded bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
+                  {meta.result}
+                </span>
+              )}
+            </div>
+
+            {/* Eval Bar + Framed Board */}
+            <div className="flex items-stretch gap-2.5">
+              <EvalBar cp={displayedCp} mate={displayedMate} orientation={orientation} />
+              <div className="flex-1 min-w-0">
+                <ChessBoard
+                  fen={currentFen}
+                  orientation={orientation}
+                  lastMove={lastMove}
+                  lastMoveCategory={currentReviewMove?.category}
+                  engineLines={liveEval?.fen === currentFen ? liveEval.lines : []}
+                  showBestArrow={showBestArrow}
+                  showAltArrow={showAltArrow}
+                  interactive={!isReviewing}
+                  onMove={handleManualMove}
+                />
+              </div>
+            </div>
+
+            {/* Bottom Player Bar */}
+            <div className="flex items-center justify-between px-2 py-1.5 rounded-[8px] bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className="w-5 h-5 rounded-[5px] border border-[var(--border-strong)] shrink-0 flex items-center justify-center text-[11px] font-bold"
+                  style={{
+                    backgroundColor:
+                      bottomPlayer.color === 'w' ? 'oklch(0.95 0.004 85)' : 'oklch(0.18 0.005 85)',
+                    color:
+                      bottomPlayer.color === 'w' ? 'oklch(0.18 0.005 85)' : 'oklch(0.95 0.004 85)',
+                  }}
+                >
+                  ♔
+                </span>
+                <span className="font-bold text-[var(--text-primary)] truncate">
+                  {bottomPlayer.name}
+                </span>
+                {bottomPlayer.elo && (
+                  <span className="font-mono-chess text-[var(--text-muted)]">
+                    ({bottomPlayer.elo})
+                  </span>
+                )}
+                {bottomPlayer.adv > 0 && (
+                  <span className="font-mono-chess text-[11px] font-bold px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] text-[var(--accent-green)]">
+                    +{bottomPlayer.adv}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showBestArrow}
+                    onChange={(e) => setShowBestArrow(e.target.checked)}
+                    className="accent-[var(--accent-green)]"
+                  />
+                  Panah Best
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showAltArrow}
+                    onChange={(e) => setShowAltArrow(e.target.checked)}
+                    className="accent-[oklch(0.68_0.13_230)]"
+                  />
+                  Opsi #2
+                </label>
+              </div>
+            </div>
+
+            {/* Quick Action Bar */}
+            <div className="chess-surface px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    if (!liveEval || liveEval.fen !== currentFen) return;
+                    const best = liveEval.lines[0]?.bestMoveUci;
+                    if (best) handlePlayEngineMove(best);
+                  }}
+                  disabled={!liveEval || liveEval.fen !== currentFen || !liveEval.lines[0] || isReviewing}
+                  className="px-3 py-1.5 rounded-[7px] text-xs font-bold chess-btn-secondary flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                  style={{ color: 'var(--accent-green)' }}
+                >
+                  <Wand2 className="w-3.5 h-3.5" />
+                  Jalanin Best Move
+                </button>
+                <button
+                  onClick={handleUndo}
+                  disabled={currentPly === 0 || isReviewing}
+                  className="px-2.5 py-1.5 rounded-[7px] text-xs font-semibold chess-btn-secondary flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  Undo
+                </button>
+              </div>
+
+              <div className="text-[11px] text-[var(--text-muted)] hidden sm:flex items-center gap-2 font-mono-chess">
+                <span>← → Navigasi</span>
+                <span>•</span>
+                <span>F Flip</span>
+                <span>•</span>
+                <span>Space Play</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Right: Review & Analysis Sidebar */}
+        <ReviewPanel
+          meta={meta}
+          moves={moves}
+          reviewedMoves={reviewedMoves}
+          summary={reviewSummary}
+          currentPly={currentPly}
+          liveEval={liveEval}
+          isReviewing={isReviewing}
+          reviewProgress={reviewProgress}
+          reviewDepth={reviewDepth}
+          isAutoPlaying={isAutoPlaying}
+          onReviewDepthChange={setReviewDepth}
+          onStartReview={() => runFullReview(startFen, moves, reviewDepth)}
+          onStopReview={handleStopReview}
+          onSelectPly={selectPlyWithSound}
+          onToggleAutoPlay={() => setIsAutoPlaying((a) => !a)}
+          onFlipBoard={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+          onPlayEngineMove={handlePlayEngineMove}
+          onCopyPgn={handleCopyPgn}
+          onCopyFen={handleCopyFen}
+        />
+      </main>
+
+      <ImportModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onLoadGame={handleLoadGame}
+      />
+    </div>
+  );
+}
+
+export default App;
