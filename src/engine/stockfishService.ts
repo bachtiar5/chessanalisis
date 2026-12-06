@@ -54,7 +54,8 @@ class StockfishService {
 
     this.initPromise = new Promise<void>((resolve, reject) => {
       try {
-        const worker = new Worker('/engine/stockfish-19-lite-single.js');
+        const workerUrl = `${import.meta.env.BASE_URL}engine/stockfish-19-lite-single.js`;
+        const worker = new Worker(workerUrl);
         this.worker = worker;
 
         const onInitMsg = (e: MessageEvent) => {
