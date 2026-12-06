@@ -57,11 +57,18 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   const [pendingPromo, setPendingPromo] = useState<{ from: string; to: string; color: PieceColor } | null>(
     null
   );
+  // Pro right-click annotations (custom arrows & highlighted squares)
+  const [userArrows, setUserArrows] = useState<Array<{ from: string; to: string; color: string }>>([]);
+  const [userHighlights, setUserHighlights] = useState<Record<string, string>>({});
+  const [rightDragFrom, setRightDragFrom] = useState<string | null>(null);
 
-  // Clear stale square selection when navigating between moves
+  // Clear stale square selection and annotations when navigating between moves
   useEffect(() => {
     setSelectedSquare(null);
     setPendingPromo(null);
+    setUserArrows([]);
+    setUserHighlights({});
+    setRightDragFrom(null);
   }, [fen]);
 
   const chess = useMemo(() => new Chess(fen), [fen]);
@@ -110,6 +117,10 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   };
 
   const handleSquareClick = (sq: string) => {
+    if (userArrows.length > 0 || Object.keys(userHighlights).length > 0) {
+      setUserArrows([]);
+      setUserHighlights({});
+    }
     if (!interactive) return;
 
     if (selectedSquare && legalTargets.has(sq)) {
@@ -146,6 +157,65 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (fromSq && fromSq !== targetSq) {
       tryMove(fromSq, targetSq);
     }
+  };
+
+  const handleRightMouseDown = (e: React.MouseEvent, sq: string) => {
+    if (e.button !== 2) return;
+    e.preventDefault();
+    setRightDragFrom(sq);
+  };
+
+  const handleRightMouseUp = (e: React.MouseEvent, sq: string) => {
+    if (e.button !== 2 || !rightDragFrom) return;
+    e.preventDefault();
+    const color = e.shiftKey
+      ? 'oklch(0.60 0.22 25)'
+      : e.ctrlKey || e.metaKey
+      ? 'oklch(0.68 0.16 135)'
+      : 'oklch(0.78 0.17 75)';
+
+    if (rightDragFrom === sq) {
+      setUserHighlights((prev) => {
+        const next = { ...prev };
+        if (next[sq]) delete next[sq];
+        else next[sq] = color;
+        return next;
+      });
+    } else {
+      setUserArrows((prev) => {
+        const exists = prev.some((a) => a.from === rightDragFrom && a.to === sq);
+        if (exists) return prev.filter((a) => !(a.from === rightDragFrom && a.to === sq));
+        return [...prev, { from: rightDragFrom, to: sq, color }];
+      });
+    }
+    setRightDragFrom(null);
+  };
+
+  const renderCustomArrow = (fromSq: string, toSq: string, color: string, idx: number) => {
+    const p1 = getSvgCenter(fromSq, orientation);
+    const p2 = getSvgCenter(toSq, orientation);
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy);
+    if (len === 0) return null;
+    const startX = p1.x + (dx / len) * 14;
+    const startY = p1.y + (dy / len) * 14;
+    const endX = p2.x - (dx / len) * 28;
+    const endY = p2.y - (dy / len) * 28;
+    return (
+      <line
+        key={`user-${idx}-${fromSq}-${toSq}`}
+        x1={startX}
+        y1={startY}
+        x2={endX}
+        y2={endY}
+        stroke={color}
+        strokeWidth={14}
+        strokeLinecap="round"
+        opacity={0.85}
+        markerEnd="url(#user-arrow)"
+      />
+    );
   };
 
   const renderArrow = (
@@ -229,6 +299,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         <div
           key={sqName}
           onClick={() => handleSquareClick(sqName)}
+          onContextMenu={(e) => e.preventDefault()}
+          onMouseDown={(e) => handleRightMouseDown(e, sqName)}
+          onMouseUp={(e) => handleRightMouseUp(e, sqName)}
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => handleDrop(e, sqName)}
           className={`relative flex items-center justify-center select-none transition-colors duration-150 ${
@@ -236,6 +309,12 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
           } ${isKingInCheck ? 'square-check' : ''}`}
           style={{ backgroundColor: bgColor }}
         >
+          {userHighlights[sqName] && (
+            <div
+              className="absolute inset-0 pointer-events-none"
+              style={{ backgroundColor: userHighlights[sqName], opacity: 0.45 }}
+            />
+          )}
           {c === 0 && (
             <span
               className="absolute top-0.5 left-1 text-[10px] font-bold leading-none pointer-events-none"
@@ -370,6 +449,17 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             >
               <polygon points="3 4, 28 15, 3 26" fill="oklch(0.68 0.13 230)" />
             </marker>
+            <marker
+              id="user-arrow"
+              markerUnits="userSpaceOnUse"
+              markerWidth="34"
+              markerHeight="34"
+              refX="14"
+              refY="17"
+              orient="auto"
+            >
+              <polygon points="4 4, 32 17, 4 30" fill="oklch(0.78 0.17 75)" />
+            </marker>
           </defs>
           {showAltArrow &&
             engineLines[1] &&
@@ -377,6 +467,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
           {showBestArrow &&
             engineLines[0] &&
             renderArrow(engineLines[0].bestMoveUci, 'oklch(0.69 0.165 130)', 'sf-best', 15, 0.90)}
+          {userArrows.map((a, idx) => renderCustomArrow(a.from, a.to, a.color, idx))}
         </svg>
 
         {/* Promotion Picker Overlay */}

@@ -10,6 +10,8 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  Download,
+  Eye,
   Pause,
   Play,
   RotateCcw,
@@ -21,6 +23,7 @@ import {
 } from 'lucide-react';
 import { CATEGORY_ORDER, MOVE_CATEGORIES } from '../data/categories';
 import { EvalGraph } from './EvalGraph';
+import { ClockGraph } from './ClockGraph';
 import { ExplorerTab } from './ExplorerTab';
 import { computeFairPlayMetrics, formatEval } from '../services/reviewAnalyzer';
 import { REVIEWER_LEVELS, REVIEWER_PROFILES } from '../services/chessCoach';
@@ -43,7 +46,7 @@ export interface RetryMistakeState {
 interface ReviewPanelProps {
   meta: GameMeta;
   currentFen: string;
-  moves: Array<{ san: string; color: PieceColor }>;
+  moves: Array<{ san: string; color: PieceColor; timeSpentSec?: number }>;
   reviewedMoves: ReviewedMove[];
   summary: GameReviewSummary | null;
   currentPly: number;
@@ -54,6 +57,7 @@ interface ReviewPanelProps {
   reviewerElo: ReviewerEloLevel;
   isAutoPlaying: boolean;
   retryState: RetryMistakeState | null;
+  isShowingLine: boolean;
   onReviewDepthChange: (d: number) => void;
   onReviewerEloChange: (elo: ReviewerEloLevel) => void;
   onStartReview: () => void;
@@ -65,8 +69,11 @@ interface ReviewPanelProps {
   onStartRetry: (move: ReviewedMove) => void;
   onCancelRetry: () => void;
   onRevealRetrySolution: () => void;
+  onShowBestLine: (move: ReviewedMove) => void;
+  onStopBestLine: () => void;
   onCopyPgn: () => void;
   onCopyFen: () => void;
+  onDownloadAnnotatedPgn: () => void;
 }
 
 const CoachAvatar: React.FC<{ moodColor?: string }> = ({ moodColor = 'oklch(0.69 0.165 130)' }) => (
@@ -110,6 +117,7 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
   reviewerElo,
   isAutoPlaying,
   retryState,
+  isShowingLine,
   onReviewDepthChange,
   onReviewerEloChange,
   onStartReview,
@@ -121,8 +129,11 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
   onStartRetry,
   onCancelRetry,
   onRevealRetrySolution,
+  onShowBestLine,
+  onStopBestLine,
   onCopyPgn,
   onCopyFen,
+  onDownloadAnnotatedPgn,
 }) => {
   const [activeTab, setActiveTab] = useState<'review' | 'analysis' | 'explorer' | 'fairplay'>('review');
   const [fairPlayTarget, setFairPlayTarget] = useState<PieceColor>('b');
@@ -332,25 +343,37 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
                       ['inaccuracy', 'mistake', 'miss', 'blunder'].includes(
                         currentReviewedMove.category
                       ) && (
-                        <div className="pt-1.5 mt-1 flex items-center justify-between gap-2 text-xs border-t border-[var(--border-subtle)] shrink-0">
+                        <div className="pt-1.5 mt-1 flex items-center justify-between gap-1.5 text-xs border-t border-[var(--border-subtle)] shrink-0">
                           <span className="text-[var(--text-muted)] truncate">
                             Terbaik:{' '}
                             <strong className="font-mono-chess text-[var(--accent-green)]">
                               {currentReviewedMove.bestMoveSan}
                             </strong>
-                            <span className="ml-1.5 font-mono-chess text-[11px]">
-                              (-{currentReviewedMove.winPctLoss.toFixed(1)}%)
-                            </span>
                           </span>
-                          <button
-                            onClick={() => onStartRetry(currentReviewedMove)}
-                            className="px-2 py-0.5 rounded-[6px] text-[11px] font-bold chess-btn-secondary flex items-center gap-1 cursor-pointer shrink-0"
-                            style={{ color: 'var(--accent-green)' }}
-                            title="Latih ulang posisi ini tanpa bantuan panah engine"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            Coba Ulang
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {currentReviewedMove.bestPvUci.length > 0 && (
+                              <button
+                                onClick={() =>
+                                  isShowingLine ? onStopBestLine() : onShowBestLine(currentReviewedMove)
+                                }
+                                className="px-2 py-0.5 rounded-[6px] text-[11px] font-bold chess-btn-secondary flex items-center gap-1 cursor-pointer"
+                                style={{ color: 'oklch(0.75 0.13 220)' }}
+                                title="Putar animasi 4 langkah terbaik di papan"
+                              >
+                                <Eye className="w-3 h-3" />
+                                {isShowingLine ? 'Kembali' : 'Lihat Garis'}
+                              </button>
+                            )}
+                            <button
+                              onClick={() => onStartRetry(currentReviewedMove)}
+                              className="px-2 py-0.5 rounded-[6px] text-[11px] font-bold chess-btn-secondary flex items-center gap-1 cursor-pointer"
+                              style={{ color: 'var(--accent-green)' }}
+                              title="Latih ulang posisi ini tanpa bantuan panah engine"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              Coba Ulang
+                            </button>
+                          </div>
                         </div>
                       )}
                   </>
@@ -571,8 +594,47 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
               </div>
             )}
 
-            {/* Advantage Eval Graph */}
+            {/* Phase Accuracy Breakdown (Opening / Middlegame / Endgame) */}
+            {summary && reviewedMoves.length > 0 && (
+              <div className="chess-elevated p-2.5">
+                <div className="grid grid-cols-3 text-center gap-1.5 text-[11px]">
+                  {[
+                    { label: 'Opening', w: summary.phaseAccuracy.w.opening, b: summary.phaseAccuracy.b.opening },
+                    { label: 'Middlegame', w: summary.phaseAccuracy.w.middlegame, b: summary.phaseAccuracy.b.middlegame },
+                    { label: 'Endgame', w: summary.phaseAccuracy.w.endgame, b: summary.phaseAccuracy.b.endgame },
+                  ].map((p) => (
+                    <div key={p.label} className="p-1.5 rounded-[6px] bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
+                      <div className="text-[10px] text-[var(--text-muted)] font-semibold">{p.label}</div>
+                      <div className="font-mono-chess text-[11px] font-bold mt-0.5 flex items-center justify-center gap-1.5">
+                        <span className="text-[oklch(0.95_0.004_85)]">{p.w !== null ? `${Math.round(p.w)}%` : '—'}</span>
+                        <span className="text-[var(--text-muted)]">/</span>
+                        <span className="text-[var(--text-secondary)]">{p.b !== null ? `${Math.round(p.b)}%` : '—'}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Advantage Eval Graph + Clock Graph */}
             <EvalGraph moves={reviewedMoves} currentPly={currentPly} onSelectPly={onSelectPly} />
+            <ClockGraph
+              moves={moves}
+              reviewedMoves={reviewedMoves}
+              currentPly={currentPly}
+              onSelectPly={onSelectPly}
+            />
+
+            {/* Export Annotated PGN */}
+            {reviewedMoves.length > 0 && !isReviewing && (
+              <button
+                onClick={onDownloadAnnotatedPgn}
+                className="w-full py-2 px-3 rounded-[8px] text-xs font-bold chess-btn-secondary flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-[var(--accent-green)]" />
+                Download PGN Beranotasi (Komentar Coach)
+              </button>
+            )}
 
             {/* 10 Classification Breakdown with Crisp SVG Badges */}
             <div className="chess-elevated p-3">

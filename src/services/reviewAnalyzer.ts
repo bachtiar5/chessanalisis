@@ -1,12 +1,13 @@
 import { Chess } from 'chess.js';
-import { stockfishService } from '../engine/stockfishService';
+import { evaluateBatchParallel } from '../engine/stockfishPool';
 import { ensureEcoBookLoaded, isKnownEcoPosition, lookupOpening } from '../data/openings';
 import { CATEGORY_ORDER } from '../data/categories';
-import { buildRichCoachInsight, REVIEWER_PROFILES } from './chessCoach';
+import { buildRichCoachInsight, detectGamePhase, REVIEWER_PROFILES } from './chessCoach';
 import type {
   GameMeta,
   GameReviewSummary,
   MoveCategoryKey,
+  PhaseAccuracy,
   PositionEval,
   ReviewedMove,
   ReviewerEloLevel,
@@ -353,6 +354,7 @@ export function classifySingleMove(
 
   const evalAfterStr = formatEval(evAfter.cp, evAfter.mate);
   const bestPvSan = topLine?.pvSan ?? [];
+  const bestPvUci = topLine?.pvUci ?? [];
   const insight = buildRichCoachInsight({
     fenBefore: mv.fenBefore,
     fenAfter: mv.fenAfter,
@@ -401,6 +403,7 @@ export function classifySingleMove(
     coachTag: insight.tag,
     comment: insight.comment,
     bestPvSan,
+    bestPvUci,
     clockSec: mv.clockSec,
     timeSpentSec: mv.timeSpentSec,
     isForcedOrBook,
@@ -437,50 +440,76 @@ export async function analyzeFullGame(
 ): Promise<{ reviewedMoves: ReviewedMove[]; summary: GameReviewSummary; evalsByPly: PositionEval[] }> {
   await ensureEcoBookLoaded();
 
-  const depth = options.depth ?? 14;
+  const depth = options.depth ?? 16;
   const reviewerElo = options.reviewerElo ?? 1600;
   const totalPositions = moves.length + 1;
-  const evalsByPly: PositionEval[] = [];
-  const reviewedMoves: ReviewedMove[] = [];
+  const evalsByPly: Array<PositionEval | undefined> = new Array(totalPositions);
+  const reviewedByIdx: Array<ReviewedMove | undefined> = new Array(moves.length);
+  let completedCount = 0;
+
+  const pgnContext = options.pgnContext;
+  const tasks = Array.from({ length: totalPositions }, (_, i) => ({
+    index: i,
+    fen: i === 0 ? startFen : moves[i - 1].fenAfter,
+    multiPv: i < totalPositions - 1 ? 2 : 1,
+    useCloud: i <= 16,
+  }));
+
+  await evaluateBatchParallel(tasks, depth, {
+    signal: options.signal,
+    onItemComplete: (idx, ev) => {
+      evalsByPly[idx] = ev;
+      completedCount++;
+
+      // Whenever adjacent evals become ready, classify their move immediately
+      if (idx > 0 && evalsByPly[idx - 1] && !reviewedByIdx[idx - 1]) {
+        reviewedByIdx[idx - 1] = classifySingleMove(
+          idx - 1,
+          moves[idx - 1],
+          evalsByPly[idx - 1]!,
+          ev,
+          reviewerElo
+        );
+      }
+      if (idx < moves.length && evalsByPly[idx + 1] && !reviewedByIdx[idx]) {
+        reviewedByIdx[idx] = classifySingleMove(
+          idx,
+          moves[idx],
+          ev,
+          evalsByPly[idx + 1]!,
+          reviewerElo
+        );
+      }
+
+      const readyMoves = reviewedByIdx.filter((m): m is ReviewedMove => Boolean(m));
+      const partialSummary = buildReviewSummary(readyMoves, '', '', pgnContext);
+      options.onProgress?.(completedCount, totalPositions, readyMoves, partialSummary);
+    },
+  });
+
+  const finalEvals = evalsByPly.filter((e): e is PositionEval => Boolean(e));
+  const finalMoves: ReviewedMove[] = [];
   let lastOpeningName = '';
   let lastOpeningEco = '';
 
-  const pgnContext = options.pgnContext;
-
-  for (let i = 0; i < totalPositions; i++) {
-    if (options.signal?.aborted) {
-      throw new Error('Analisis dibatalkan.');
+  for (let i = 0; i < moves.length; i++) {
+    const rev =
+      reviewedByIdx[i] ||
+      (finalEvals[i] && finalEvals[i + 1]
+        ? classifySingleMove(i, moves[i], finalEvals[i], finalEvals[i + 1], reviewerElo)
+        : null);
+    if (!rev) break;
+    if (rev.openingName) {
+      lastOpeningName = rev.openingName;
+      if (rev.openingEco) lastOpeningEco = rev.openingEco;
     }
-    const fen = i === 0 ? startFen : moves[i - 1].fenAfter;
-    const ev = await stockfishService.evaluate(fen, {
-      depth,
-      multiPv: i < totalPositions - 1 ? 2 : 1,
-      useCloud: i <= 16,
-    });
-    evalsByPly.push(ev);
-
-    if (i > 0) {
-      const reviewed = classifySingleMove(i - 1, moves[i - 1], evalsByPly[i - 1], ev, reviewerElo);
-      if (reviewed.openingName) {
-        lastOpeningName = reviewed.openingName;
-        if (reviewed.openingEco) lastOpeningEco = reviewed.openingEco;
-      }
-      reviewedMoves.push(reviewed);
-    }
-
-    const partialSummary = buildReviewSummary(
-      reviewedMoves,
-      lastOpeningName,
-      lastOpeningEco,
-      pgnContext
-    );
-    options.onProgress?.(i + 1, totalPositions, [...reviewedMoves], partialSummary);
+    finalMoves.push(rev);
   }
 
   return {
-    reviewedMoves,
-    summary: buildReviewSummary(reviewedMoves, lastOpeningName, lastOpeningEco, pgnContext),
-    evalsByPly,
+    reviewedMoves: finalMoves,
+    summary: buildReviewSummary(finalMoves, lastOpeningName, lastOpeningEco, pgnContext),
+    evalsByPly: finalEvals,
   };
 }
 
@@ -583,6 +612,26 @@ export function buildReviewSummary(
   const hasWhiteMoves = reviewedMoves.some((m) => m.color === 'w');
   const hasBlackMoves = reviewedMoves.some((m) => m.color === 'b');
 
+  const computePhaseAcc = (color: 'w' | 'b'): PhaseAccuracy => {
+    const buckets: Record<'Opening' | 'Middlegame' | 'Endgame', number[]> = {
+      Opening: [],
+      Middlegame: [],
+      Endgame: [],
+    };
+    for (const m of reviewedMoves) {
+      if (m.color !== color) continue;
+      const phase = detectGamePhase(m.fenBefore, m.ply);
+      buckets[phase].push(m.accuracy);
+    }
+    const meanOrNull = (arr: number[]) =>
+      arr.length === 0 ? null : Math.round((arr.reduce((s, v) => s + v, 0) / arr.length) * 10) / 10;
+    return {
+      opening: meanOrNull(buckets.Opening),
+      middlegame: meanOrNull(buckets.Middlegame),
+      endgame: meanOrNull(buckets.Endgame),
+    };
+  };
+
   return {
     whiteAccuracy,
     blackAccuracy,
@@ -619,10 +668,66 @@ export function buildReviewSummary(
         })
       : 0,
     eloAnchored: wRealElo !== null || bRealElo !== null,
+    phaseAccuracy: {
+      w: computePhaseAcc('w'),
+      b: computePhaseAcc('b'),
+    },
     counts,
     openingEco: openingEco || undefined,
     openingName: openingName || 'Standard Game',
   };
+}
+
+const CATEGORY_NAG: Partial<Record<MoveCategoryKey, string>> = {
+  brilliant: '!!',
+  great: '!',
+  inaccuracy: '?!',
+  mistake: '?',
+  miss: '?',
+  blunder: '??',
+};
+
+export function buildAnnotatedPgn(
+  startFen: string,
+  moves: Array<{ san: string; color: 'w' | 'b' }>,
+  reviewedMoves: ReviewedMove[],
+  meta: GameMeta
+): string {
+  const headerLines = [
+    `[Event "${meta.event || 'CheckReview Analysis'}"]`,
+    `[Site "CheckReview"]`,
+    `[Date "${meta.date || new Date().toISOString().slice(0, 10).replace(/-/g, '.')}"]`,
+    `[White "${meta.whiteName}"]`,
+    `[Black "${meta.blackName}"]`,
+    `[Result "${meta.result || '*'}"]`,
+  ];
+  if (meta.whiteElo) headerLines.push(`[WhiteElo "${meta.whiteElo}"]`);
+  if (meta.blackElo) headerLines.push(`[BlackElo "${meta.blackElo}"]`);
+  if (meta.opening) headerLines.push(`[Opening "${meta.opening}"]`);
+  const defaultFen = new Chess().fen();
+  if (startFen !== defaultFen) {
+    headerLines.push(`[SetUp "1"]`);
+    headerLines.push(`[FEN "${startFen}"]`);
+  }
+
+  const tokens: string[] = [];
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
+    const rev = reviewedMoves[i];
+    const moveNum = Math.floor(i / 2) + 1;
+    if (m.color === 'w') tokens.push(`${moveNum}.`);
+    else if (i === 0) tokens.push(`${moveNum}...`);
+
+    const nag = rev ? CATEGORY_NAG[rev.category] || '' : '';
+    tokens.push(`${m.san}${nag}`);
+    if (rev?.comment) {
+      const cleanComment = rev.comment.replace(/[{}]/g, '');
+      tokens.push(`{ ${cleanComment} }`);
+    }
+  }
+  tokens.push(meta.result || '*');
+
+  return `${headerLines.join('\n')}\n\n${tokens.join(' ')}\n`;
 }
 
 export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColor: 'w' | 'b') {

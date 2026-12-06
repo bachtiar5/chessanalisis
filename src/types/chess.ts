@@ -66,6 +66,7 @@ export interface ReviewedMove {
   coachTag: string;
   comment: string;
   bestPvSan: string[];
+  bestPvUci: string[];
   clockSec?: number;
   timeSpentSec?: number;
   isForcedOrBook: boolean;
@@ -90,6 +91,12 @@ export interface GameMeta {
   url?: string;
 }
 
+export interface PhaseAccuracy {
+  opening: number | null;
+  middlegame: number | null;
+  endgame: number | null;
+}
+
 export interface GameReviewSummary {
   whiteAccuracy: number;
   blackAccuracy: number;
@@ -98,6 +105,10 @@ export interface GameReviewSummary {
   whiteEstElo: number;
   blackEstElo: number;
   eloAnchored: boolean;
+  phaseAccuracy: {
+    w: PhaseAccuracy;
+    b: PhaseAccuracy;
+  };
   counts: {
     w: Record<MoveCategoryKey, number>;
     b: Record<MoveCategoryKey, number>;

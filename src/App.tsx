@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import {
+  BarChart3,
   BookOpen,
   ChevronFirst,
   ChevronLast,
@@ -23,10 +24,12 @@ import { ChessBoard } from './components/ChessBoard';
 import { EvalBar } from './components/EvalBar';
 import { ReviewPanel, type RetryMistakeState } from './components/ReviewPanel';
 import { PracticePanel, type PracticeCoachFeedback } from './components/PracticePanel';
+import { ScoutingDashboard } from './components/ScoutingDashboard';
 import { ImportModal } from './components/ImportModal';
 import { stockfishService } from './engine/stockfishService';
 import {
   analyzeFullGame,
+  buildAnnotatedPgn,
   buildReviewSummary,
   classifySingleMove,
   formatEval,
@@ -54,7 +57,7 @@ import type {
 } from './types/chess';
 
 const DEFAULT_START_FEN = new Chess().fen();
-const APP_VERSION = 'v2.3.0';
+const APP_VERSION = 'v3.0.0';
 const LESSONS_STORAGE_KEY = 'checkreview_completed_lessons_v1';
 
 const INITIAL_PRACTICE_FEEDBACK: PracticeCoachFeedback = {
@@ -127,8 +130,13 @@ function getMaterialDiff(fen: string): { whiteAdvantage: number } {
 }
 
 export function App() {
-  const [appMode, setAppMode] = useState<'analyze' | 'practice'>('analyze');
+  const [appMode, setAppMode] = useState<'analyze' | 'practice' | 'scouting'>('analyze');
   const [practiceSubTab, setPracticeSubTab] = useState<'bot' | 'lessons'>('bot');
+  const [pvPreview, setPvPreview] = useState<{
+    fens: string[];
+    moves: Array<{ from: string; to: string; san: string }>;
+    step: number;
+  } | null>(null);
   const [botElo, setBotElo] = useState<BotEloPreset>(400);
   const [playerColor, setPlayerColor] = useState<PieceColor>('w');
   const [botThinking, setBotThinking] = useState(false);
@@ -171,7 +179,7 @@ export function App() {
   const [reviewSummary, setReviewSummary] = useState<GameReviewSummary | null>(null);
   const [isReviewing, setIsReviewing] = useState(false);
   const [reviewProgress, setReviewProgress] = useState({ current: 0, total: 0 });
-  const [reviewDepth, setReviewDepth] = useState<number>(14);
+  const [reviewDepth, setReviewDepth] = useState<number>(16);
   const [reviewerElo, setReviewerElo] = useState<ReviewerEloLevel>(1600);
   const [isAutoPlaying, setIsAutoPlaying] = useState(false);
   const [retryState, setRetryState] = useState<RetryMistakeState | null>(null);
@@ -185,15 +193,22 @@ export function App() {
   } | null>(null);
 
   const currentFen = useMemo(() => {
+    if (pvPreview && pvPreview.fens[pvPreview.step]) {
+      return pvPreview.fens[pvPreview.step];
+    }
     if (currentPly === 0) return startFen;
     return moves[currentPly - 1]?.fenAfter ?? startFen;
-  }, [startFen, moves, currentPly]);
+  }, [pvPreview, startFen, moves, currentPly]);
 
   const lastMove = useMemo(() => {
+    if (pvPreview && pvPreview.step > 0) {
+      const pm = pvPreview.moves[pvPreview.step - 1];
+      return pm ? { from: pm.from, to: pm.to, ply: 1000 + pvPreview.step } : null;
+    }
     if (currentPly === 0) return null;
     const m = moves[currentPly - 1];
     return m ? { from: m.from, to: m.to, ply: currentPly } : null;
-  }, [moves, currentPly]);
+  }, [pvPreview, moves, currentPly]);
 
   const currentReviewMove = currentPly > 0 ? reviewedMoves[currentPly - 1] ?? null : null;
   const material = useMemo(() => getMaterialDiff(currentFen), [currentFen]);
@@ -263,11 +278,23 @@ export function App() {
     (ply: number) => {
       setIsAutoPlaying(false);
       setRetryState(null);
+      setPvPreview(null);
       setCurrentPly(ply);
       playSoundForPly(ply, moves, reviewedMoves);
     },
     [moves, reviewedMoves, playSoundForPly]
   );
+
+  // Animate PV Best Line preview ("Lihat Garis")
+  useEffect(() => {
+    if (!pvPreview) return;
+    if (pvPreview.step >= pvPreview.fens.length - 1) return;
+    const timer = window.setTimeout(() => {
+      setPvPreview((prev) => (prev ? { ...prev, step: prev.step + 1 } : null));
+      soundManager.playMove();
+    }, 750);
+    return () => window.clearTimeout(timer);
+  }, [pvPreview]);
 
   // Sync sound manager toggle
   useEffect(() => {
@@ -678,8 +705,9 @@ export function App() {
     });
   }, []);
 
-  const handleSwitchAppMode = (mode: 'analyze' | 'practice') => {
+  const handleSwitchAppMode = (mode: 'analyze' | 'practice' | 'scouting') => {
     if (mode === appMode) return;
+    setPvPreview(null);
     setAppMode(mode);
     if (mode === 'practice') {
       if (practiceSubTab === 'bot') {
@@ -688,6 +716,41 @@ export function App() {
         loadPracticeLesson(activeLesson);
       }
     }
+  };
+
+  const handleShowBestLine = (mv: ReviewedMove) => {
+    if (!mv.bestPvUci || mv.bestPvUci.length === 0) return;
+    const c = new Chess(mv.fenBefore);
+    const fens: string[] = [mv.fenBefore];
+    const lineMoves: Array<{ from: string; to: string; san: string }> = [];
+    for (const uci of mv.bestPvUci.slice(0, 4)) {
+      if (uci.length < 4) break;
+      try {
+        const res = c.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
+        if (!res) break;
+        lineMoves.push({ from: res.from, to: res.to, san: res.san });
+        fens.push(c.fen());
+      } catch {
+        break;
+      }
+    }
+    if (lineMoves.length > 0) {
+      setIsAutoPlaying(false);
+      setRetryState(null);
+      setPvPreview({ fens, moves: lineMoves, step: 1 });
+      soundManager.playMove();
+    }
+  };
+
+  const handleDownloadAnnotatedPgn = () => {
+    const pgnText = buildAnnotatedPgn(startFen, moves, reviewedMoves, meta);
+    const blob = new Blob([pgnText], { type: 'application/x-chess-pgn;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `CheckReview_${meta.whiteName}_vs_${meta.blackName}.pgn`.replace(/\s+/g, '_');
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleSwitchPracticeSubTab = (sub: 'bot' | 'lessons') => {
@@ -1035,6 +1098,17 @@ export function App() {
                 <GraduationCap className="w-3.5 h-3.5" />
                 Latihan &amp; Bot
               </button>
+              <button
+                onClick={() => handleSwitchAppMode('scouting')}
+                className={`px-3 py-1 rounded-[6px] font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  appMode === 'scouting'
+                    ? 'bg-[var(--accent-green)] text-[var(--accent-green-ink)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                Scouting
+              </button>
             </div>
 
             {/* Sound Toggle */}
@@ -1093,6 +1167,16 @@ export function App() {
       </header>
 
       {/* Main Workspace */}
+      {appMode === 'scouting' ? (
+        <main className="flex-1">
+          <ScoutingDashboard
+            onAnalyzeGame={(parsed, searchedUser) => {
+              setAppMode('analyze');
+              handleLoadGame(parsed, true, searchedUser);
+            }}
+          />
+        </main>
+      ) : (
       <main className="max-w-[1280px] w-full mx-auto px-3 sm:px-5 py-4 flex-1 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_405px] gap-5 items-start">
         {/* Left: Board Stage */}
         <section className="flex flex-col items-center w-full">
@@ -1427,6 +1511,7 @@ export function App() {
             reviewerElo={reviewerElo}
             isAutoPlaying={isAutoPlaying}
             retryState={retryState}
+            isShowingLine={Boolean(pvPreview)}
             onReviewDepthChange={setReviewDepth}
             onReviewerEloChange={handleReviewerEloChange}
             onStartReview={() =>
@@ -1444,6 +1529,7 @@ export function App() {
             onPlayEngineMove={handlePlayEngineMove}
             onStartRetry={(mv) => {
               setIsAutoPlaying(false);
+              setPvPreview(null);
               setRetryState({ ply: mv.ply, move: mv, status: 'asking' });
               setCurrentPly(Math.max(0, mv.ply - 1));
             }}
@@ -1456,11 +1542,15 @@ export function App() {
                 setRetryState({ ...retryState, status: 'solved' });
               }
             }}
+            onShowBestLine={handleShowBestLine}
+            onStopBestLine={() => setPvPreview(null)}
             onCopyPgn={handleCopyPgn}
             onCopyFen={handleCopyFen}
+            onDownloadAnnotatedPgn={handleDownloadAnnotatedPgn}
           />
         )}
       </main>
+      )}
 
       <ImportModal
         open={importOpen}
