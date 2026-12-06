@@ -115,7 +115,7 @@ class StockfishService {
   public getCachedAny(fen: string): PositionEval | null {
     let best: PositionEval | null = null;
     for (const ev of this.evalCache.values()) {
-      if (ev.fen !== fen) continue;
+      if (ev.fen !== fen || ev.lines.length === 0) continue;
       if (
         !best ||
         ev.lines.length > best.lines.length ||
@@ -206,10 +206,31 @@ class StockfishService {
         job.onUpdate(this.buildSnapshot(job.fen));
       }
     } else if (line.startsWith('bestmove ')) {
+      const bmParts = line.trim().split(/\s+/);
+      const bmUci = bmParts[1];
+      // Fallback: if Stockfish returned bestmove before emitting an info pv line (e.g. forced/fast move), synthesize line 1 from bestmove
+      if (this.lineMap.size === 0 && bmUci && bmUci !== '(none)' && bmUci.length >= 4) {
+        const pvSan = uciLineToSan(job.fen, [bmUci]);
+        if (pvSan.length > 0) {
+          this.lineMap.set(1, {
+            multipv: 1,
+            depth: 1,
+            cp: 0,
+            mate: null,
+            pvUci: [bmUci],
+            pvSan,
+            bestMoveUci: bmUci,
+            bestMoveSan: pvSan[0],
+          });
+        }
+      }
+
       const snapshot = this.buildSnapshot(job.fen);
       const cacheKey = `${job.fen}|d${job.depth}|pv${job.multiPv}`;
-      if (this.evalCache.size > 500) this.evalCache.clear();
-      this.evalCache.set(cacheKey, snapshot);
+      if (snapshot.lines.length > 0) {
+        if (this.evalCache.size > 500) this.evalCache.clear();
+        this.evalCache.set(cacheKey, snapshot);
+      }
 
       const finished = this.activeJob;
       this.activeJob = null;

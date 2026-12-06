@@ -210,34 +210,64 @@ export function App() {
       });
     };
 
-    stockfishService
-      .evaluate(currentFen, {
-        depth: 15,
-        multiPv: 3,
-        useCloud: false,
-        onUpdate: (ev) => {
+    const startLiveSearch = () => {
+      stockfishService
+        .evaluate(currentFen, {
+          depth: 15,
+          multiPv: 3,
+          useCloud: false,
+          onUpdate: (ev) => {
+            if (cancelled || ev.fen !== currentFen || ev.lines.length === 0) return;
+            setLiveEval((prev) => {
+              if (
+                prev &&
+                prev.fen === ev.fen &&
+                ev.lines.length < prev.lines.length &&
+                ev.depth <= prev.depth
+              ) {
+                return prev;
+              }
+              return ev;
+            });
+            tryLiveClassify(ev);
+          },
+        })
+        .then((ev) => {
           if (cancelled || ev.fen !== currentFen) return;
           setLiveEval((prev) => {
-            if (prev && prev.fen === ev.fen && ev.lines.length < prev.lines.length && ev.depth <= prev.depth) {
+            if (ev.lines.length === 0 && prev && prev.fen === ev.fen && prev.lines.length > 0) {
               return prev;
             }
             return ev;
           });
           tryLiveClassify(ev);
-        },
-      })
-      .then((ev) => {
-        if (cancelled || ev.fen !== currentFen) return;
-        setLiveEval(ev);
-        tryLiveClassify(ev);
-        if (pendingClassifyRef.current?.move.fenAfter === ev.fen) {
-          pendingClassifyRef.current = null;
-        }
-      })
-      .catch(() => {});
+          if (pendingClassifyRef.current?.move.fenAfter === ev.fen) {
+            pendingClassifyRef.current = null;
+          }
+        })
+        .catch(() => {});
+    };
+
+    startLiveSearch();
+
+    // Watchdog: if engine hasn't emitted lines within 1.2s on an active position, nudge once
+    const retryTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      const latest = stockfishService.getCachedAny(currentFen);
+      if (latest && latest.lines.length > 0) {
+        setLiveEval(latest);
+        return;
+      }
+      setLiveEval((prev) => {
+        if (prev && prev.fen === currentFen && prev.lines.length > 0) return prev;
+        startLiveSearch();
+        return prev;
+      });
+    }, 1200);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(retryTimer);
     };
   }, [currentFen, currentPly, isReviewing, reviewerElo, meta.whiteElo, meta.blackElo]);
 
@@ -492,6 +522,32 @@ export function App() {
     navigator.clipboard?.writeText(currentFen);
   };
 
+  const activeEngineLines = useMemo(() => {
+    if (liveEval && liveEval.fen === currentFen && liveEval.lines.length > 0) {
+      return liveEval.lines;
+    }
+    const reviewEval = reviewEvalsRef.current[currentPly];
+    if (reviewEval && reviewEval.fen === currentFen && reviewEval.lines.length > 0) {
+      return reviewEval.lines;
+    }
+    const nextReviewed = reviewedMoves[currentPly];
+    if (nextReviewed && nextReviewed.fenBefore === currentFen && nextReviewed.bestMoveUci) {
+      return [
+        {
+          multipv: 1,
+          depth: 14,
+          cp: nextReviewed.evalBeforeCp,
+          mate: null,
+          pvUci: [nextReviewed.bestMoveUci],
+          pvSan: nextReviewed.bestPvSan.length > 0 ? nextReviewed.bestPvSan : [nextReviewed.bestMoveSan || nextReviewed.bestMoveUci],
+          bestMoveUci: nextReviewed.bestMoveUci,
+          bestMoveSan: nextReviewed.bestMoveSan || nextReviewed.bestMoveUci,
+        },
+      ];
+    }
+    return [];
+  }, [liveEval, currentFen, currentPly, reviewedMoves]);
+
   const displayedCp = currentReviewMove ? currentReviewMove.evalAfterCp : liveEval?.cp ?? 0;
   const displayedMate = currentReviewMove ? currentReviewMove.mateAfter : liveEval?.mate ?? null;
 
@@ -651,13 +707,13 @@ export function App() {
                 <span className="text-[var(--text-secondary)]">
                   {sideToMove === 'w' ? 'Giliran Putih' : 'Giliran Hitam'}
                 </span>
-                {liveEval && liveEval.fen === currentFen && liveEval.lines[0] && !retryState && (
+                {activeEngineLines[0] && !retryState && (
                   <button
-                    onClick={() => handlePlayEngineMove(liveEval.lines[0].bestMoveUci)}
+                    onClick={() => handlePlayEngineMove(activeEngineLines[0].bestMoveUci)}
                     className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] text-[var(--accent-green)] font-bold cursor-pointer"
                     title="Klik untuk menjalankan rekomendasi terbaik Stockfish"
                   >
-                    Best: {liveEval.lines[0].bestMoveSan} ({formatEval(liveEval.cp, liveEval.mate)})
+                    Best: {activeEngineLines[0].bestMoveSan} ({formatEval(activeEngineLines[0].cp, activeEngineLines[0].mate)})
                   </button>
                 )}
               </div>
@@ -704,7 +760,7 @@ export function App() {
                   orientation={orientation}
                   lastMove={lastMove}
                   lastMoveCategory={retryState ? undefined : currentReviewMove?.category}
-                  engineLines={liveEval?.fen === currentFen ? liveEval.lines : []}
+                  engineLines={activeEngineLines}
                   showBestArrow={showBestArrow && (!retryState || retryState.status === 'solved')}
                   showAltArrow={showAltArrow && !retryState}
                   interactive={!isReviewing}
@@ -769,11 +825,10 @@ export function App() {
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => {
-                    if (!liveEval || liveEval.fen !== currentFen) return;
-                    const best = liveEval.lines[0]?.bestMoveUci;
+                    const best = activeEngineLines[0]?.bestMoveUci;
                     if (best) handlePlayEngineMove(best);
                   }}
-                  disabled={!liveEval || liveEval.fen !== currentFen || !liveEval.lines[0] || isReviewing}
+                  disabled={!activeEngineLines[0] || isReviewing}
                   className="px-3 py-1.5 rounded-[7px] text-xs font-bold chess-btn-secondary flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                   style={{ color: 'var(--accent-green)' }}
                 >
