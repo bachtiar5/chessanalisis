@@ -2,10 +2,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Chess } from 'chess.js';
 import {
   BookOpen,
+  ChevronFirst,
+  ChevronLast,
+  ChevronLeft,
+  ChevronRight,
   Download,
   GraduationCap,
   Palette,
+  Pause,
+  Play,
   RotateCcw,
+  RotateCw,
   Sparkles,
   Undo2,
   Volume2,
@@ -47,7 +54,7 @@ import type {
 } from './types/chess';
 
 const DEFAULT_START_FEN = new Chess().fen();
-const APP_VERSION = 'v2.2.0';
+const APP_VERSION = 'v2.2.1';
 const LESSONS_STORAGE_KEY = 'checkreview_completed_lessons_v1';
 
 const INITIAL_PRACTICE_FEEDBACK: PracticeCoachFeedback = {
@@ -1163,37 +1170,87 @@ export function App() {
               </div>
             </div>
 
-            {/* Quick Action Bar */}
-            <div className="chess-surface px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+            {/* Quick Action Bar — mobile & desktop controls directly below board */}
+            <div className="chess-surface px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {appMode === 'analyze' && (
+                  <button
+                    onClick={() => {
+                      const best = activeEngineLines[0]?.bestMoveUci;
+                      if (best) handlePlayEngineMove(best);
+                    }}
+                    disabled={!activeEngineLines[0] || isReviewing}
+                    className="px-2.5 py-1.5 rounded-[7px] text-xs font-bold chess-btn-secondary flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    style={{ color: 'var(--accent-green)' }}
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                    <span className="hidden xs:inline sm:inline">Best Move</span>
+                  </button>
+                )}
                 <button
-                  onClick={() => {
-                    const best = activeEngineLines[0]?.bestMoveUci;
-                    if (best) handlePlayEngineMove(best);
-                  }}
-                  disabled={!activeEngineLines[0] || isReviewing}
-                  className="px-3 py-1.5 rounded-[7px] text-xs font-bold chess-btn-secondary flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-                  style={{ color: 'var(--accent-green)' }}
-                >
-                  <Wand2 className="w-3.5 h-3.5" />
-                  Jalanin Best Move
-                </button>
-                <button
-                  onClick={handleUndo}
-                  disabled={currentPly === 0 || isReviewing}
+                  onClick={appMode === 'practice' && practiceSubTab === 'bot' ? handleBotTakeback : handleUndo}
+                  disabled={currentPly === 0 || isReviewing || botThinking}
                   className="px-2.5 py-1.5 rounded-[7px] text-xs font-semibold chess-btn-secondary flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                  title="Undo langkah"
                 >
                   <Undo2 className="w-3.5 h-3.5" />
-                  Undo
+                  <span>Undo</span>
                 </button>
               </div>
 
-              <div className="text-[11px] text-[var(--text-muted)] hidden sm:flex items-center gap-2 font-mono-chess">
-                <span>← → Navigasi</span>
-                <span>•</span>
-                <span>F Flip</span>
-                <span>•</span>
-                <span>Space Play</span>
+              <div className="flex items-center gap-1">
+                {appMode === 'analyze' && (
+                  <>
+                    <button
+                      onClick={() => selectPlyWithSound(0)}
+                      disabled={currentPly === 0}
+                      className="p-1.5 rounded-[6px] chess-btn-secondary disabled:opacity-35 cursor-pointer"
+                      title="Awal (Home)"
+                    >
+                      <ChevronFirst className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={() => selectPlyWithSound(Math.max(0, currentPly - 1))}
+                      disabled={currentPly === 0}
+                      className="p-1.5 rounded-[6px] chess-btn-secondary disabled:opacity-35 cursor-pointer"
+                      title="Sebelumnya (←)"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={() => setIsAutoPlaying((a) => !a)}
+                      disabled={moves.length === 0}
+                      className="p-1.5 rounded-[6px] chess-btn-secondary disabled:opacity-35 cursor-pointer"
+                      title="Putar Otomatis (Space)"
+                    >
+                      {isAutoPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                    </button>
+                    <button
+                      onClick={() => selectPlyWithSound(Math.min(moves.length, currentPly + 1))}
+                      disabled={currentPly >= moves.length}
+                      className="p-1.5 rounded-[6px] chess-btn-secondary disabled:opacity-35 cursor-pointer"
+                      title="Berikutnya (→)"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={() => selectPlyWithSound(moves.length)}
+                      disabled={currentPly >= moves.length}
+                      className="p-1.5 rounded-[6px] chess-btn-secondary disabled:opacity-35 cursor-pointer"
+                      title="Akhir (End)"
+                    >
+                      <ChevronLast className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
+                <button
+                  onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+                  className="px-2 py-1.5 rounded-[6px] chess-btn-secondary flex items-center gap-1 text-xs font-semibold cursor-pointer"
+                  title="Putar Papan (F)"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span>Flip</span>
+                </button>
               </div>
             </div>
           </div>
