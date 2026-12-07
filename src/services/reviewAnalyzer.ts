@@ -65,7 +65,9 @@ function stdDev(values: number[]): number {
 }
 
 // Exact Lichess Volatility-Weighted + Harmonic Mean aggregation (lichess-org/lila)
-function computeLichessGameAccuracy(allMoves: ReviewedMove[], color: 'w' | 'b'): number {
+function computeLichessGameAccuracy(allMovesRaw: ReviewedMove[], color: 'w' | 'b'): number {
+  const allMoves = allMovesRaw.filter((m): m is ReviewedMove => Boolean(m));
+  if (allMoves.length === 0) return 0;
   const playerIndices: number[] = [];
   for (let i = 0; i < allMoves.length; i++) {
     if (allMoves[i].color === color) playerIndices.push(i);
@@ -553,11 +555,12 @@ export function reclassifyFromEvals(
 }
 
 export function buildReviewSummary(
-  reviewedMoves: ReviewedMove[],
+  reviewedMovesRaw: ReviewedMove[],
   fallbackOpening = '',
   fallbackEco = '',
   pgnContext?: PgnReviewContext
 ): GameReviewSummary {
+  const reviewedMoves = reviewedMovesRaw.filter((m): m is ReviewedMove => Boolean(m));
   const emptyCounts = (): Record<MoveCategoryKey, number> => {
     const rec = {} as Record<MoveCategoryKey, number>;
     for (const k of CATEGORY_ORDER) rec[k] = 0;
@@ -730,8 +733,8 @@ export function buildAnnotatedPgn(
   return `${headerLines.join('\n')}\n\n${tokens.join(' ')}\n`;
 }
 
-export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColor: 'w' | 'b') {
-  const targetMoves = reviewedMoves.filter((m) => m.color === targetColor);
+export function computeFairPlayMetrics(reviewedMovesRaw: ReviewedMove[], targetColor: 'w' | 'b') {
+  const targetMoves = reviewedMovesRaw.filter((m): m is ReviewedMove => Boolean(m) && m.color === targetColor);
   if (targetMoves.length === 0) {
     return {
       testedCount: 0,
@@ -763,7 +766,7 @@ export function computeFairPlayMetrics(reviewedMoves: ReviewedMove[], targetColo
   // Eerily uniform move timing (e.g. 4-6s every single move regardless of complexity)
   const roboticTiming = timeCv !== null && avgThinkSec !== null && avgThinkSec >= 2.5 && timeCv < 0.32;
 
-  const avgAccuracy = computeLichessGameAccuracy(reviewedMoves, targetColor);
+  const avgAccuracy = computeLichessGameAccuracy(reviewedMovesRaw, targetColor);
   const avgCpl = tested.length
     ? Math.round(tested.reduce((s, m) => s + Math.min(400, m.cpLoss), 0) / tested.length)
     : 0;

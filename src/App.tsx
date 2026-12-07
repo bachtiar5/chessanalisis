@@ -65,7 +65,7 @@ import type {
 } from './types/chess';
 
 const DEFAULT_START_FEN = new Chess().fen();
-const APP_VERSION = 'v3.1.0';
+const APP_VERSION = 'v3.1.1';
 const LESSONS_STORAGE_KEY = 'checkreview_completed_lessons_v1';
 
 const INITIAL_PRACTICE_FEEDBACK: PracticeCoachFeedback = {
@@ -365,36 +365,45 @@ export function App() {
       if (!pending || pending.move.fenAfter !== ev.fen) return;
       if (ev.depth < 8 && ev.source !== 'cloud' && ev.lines.length > 0) return;
 
-      const reviewed = classifySingleMove(
-        pending.plyIndex,
-        pending.move,
-        pending.evalBefore,
-        ev,
-        appMode === 'practice' ? 800 : reviewerElo
-      );
-      setReviewedMoves((prev) => {
-        const next = prev.slice(0, pending.plyIndex);
-        next[pending.plyIndex] = reviewed;
-        setReviewSummary(
-          buildReviewSummary(next, '', '', {
-            whiteElo: meta.whiteElo,
-            blackElo: meta.blackElo,
-            result: meta.result,
-            timeClass: meta.timeClass,
-          })
+      try {
+        const reviewed = classifySingleMove(
+          pending.plyIndex,
+          pending.move,
+          pending.evalBefore,
+          ev,
+          appMode === 'practice' ? 800 : reviewerElo
         );
-        return next;
-      });
-      if (appMode === 'practice' && practiceSubTab === 'bot' && pending.move.color === playerColor) {
-        const isMistake = ['inaccuracy', 'mistake', 'miss', 'blunder'].includes(reviewed.category);
-        setCoachFeedback({
-          title: `${reviewed.san} — ${reviewed.category.toUpperCase()}`,
-          tag: reviewed.coachTag,
-          comment: reviewed.comment,
-          category: reviewed.category,
-          canTakeback: isMistake,
-          bestMoveSan: reviewed.bestMoveSan,
+        setReviewedMoves((prev) => {
+          const next = prev.slice(0, pending.plyIndex);
+          next[pending.plyIndex] = reviewed;
+          return next;
         });
+        if (appMode === 'analyze') {
+          setReviewSummary((prevSummary) => {
+            const dense = [...reviewedMoves.slice(0, pending.plyIndex), reviewed].filter(Boolean);
+            return dense.length > 0
+              ? buildReviewSummary(dense, '', '', {
+                  whiteElo: meta.whiteElo,
+                  blackElo: meta.blackElo,
+                  result: meta.result,
+                  timeClass: meta.timeClass,
+                })
+              : prevSummary;
+          });
+        }
+        if (appMode === 'practice' && practiceSubTab === 'bot' && pending.move.color === playerColor) {
+          const isMistake = ['inaccuracy', 'mistake', 'miss', 'blunder'].includes(reviewed.category);
+          setCoachFeedback({
+            title: `${reviewed.san} — ${reviewed.category.toUpperCase()}`,
+            tag: reviewed.coachTag,
+            comment: reviewed.comment,
+            category: reviewed.category,
+            canTakeback: isMistake,
+            bestMoveSan: reviewed.bestMoveSan,
+          });
+        }
+      } catch {
+        // Ignore transient classification errors on rapid state transitions
       }
     };
 
