@@ -4,15 +4,18 @@ import {
   ArrowRight,
   Bot,
   CheckCircle2,
+  Flame,
   GraduationCap,
   Lightbulb,
   Play,
   RotateCcw,
   Shield,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { BOT_LEVELS, BOT_PROFILES, type BotEloPreset } from '../services/botEngine';
 import { PRACTICE_LESSONS, type PracticeLesson } from '../data/practiceLessons';
+import type { SavedBlunderItem } from '../services/blunderBank';
 import { MOVE_CATEGORIES } from '../data/categories';
 import type { MoveCategoryKey, PieceColor } from '../types/chess';
 
@@ -26,8 +29,8 @@ export interface PracticeCoachFeedback {
 }
 
 interface PracticePanelProps {
-  subTab: 'bot' | 'lessons';
-  onSubTabChange: (t: 'bot' | 'lessons') => void;
+  subTab: 'bot' | 'lessons' | 'blunders';
+  onSubTabChange: (t: 'bot' | 'lessons' | 'blunders') => void;
 
   // Bot game props
   botElo: BotEloPreset;
@@ -58,6 +61,16 @@ interface PracticePanelProps {
   onToggleLessonHint: () => void;
   onResetLesson: () => void;
   onNextLesson: () => void;
+
+  // Blunder Bank (Woodpecker) props
+  blunderBank: SavedBlunderItem[];
+  activeBlunder: SavedBlunderItem | null;
+  blunderStatus: 'playing' | 'wrong' | 'solved';
+  blunderShowHint: boolean;
+  onSelectBlunder: (item: SavedBlunderItem) => void;
+  onToggleBlunderHint: () => void;
+  onNextBlunder: () => void;
+  onDeleteBlunder: (id: string) => void;
 }
 
 export const PracticePanel: React.FC<PracticePanelProps> = ({
@@ -89,6 +102,14 @@ export const PracticePanel: React.FC<PracticePanelProps> = ({
   onToggleLessonHint,
   onResetLesson,
   onNextLesson,
+  blunderBank,
+  activeBlunder,
+  blunderStatus,
+  blunderShowHint,
+  onSelectBlunder,
+  onToggleBlunderHint,
+  onNextBlunder,
+  onDeleteBlunder,
 }) => {
   const cat = coachFeedback.category ? MOVE_CATEGORIES[coachFeedback.category] : null;
   const completedCount = completedLessons.length;
@@ -98,30 +119,41 @@ export const PracticePanel: React.FC<PracticePanelProps> = ({
     <aside className="chess-surface flex flex-col lg:h-[calc(100vh-5.5rem)] overflow-hidden">
       {/* Top Practice Sub-tabs */}
       <div
-        className="grid grid-cols-2 border-b border-[var(--border-subtle)]"
+        className="grid grid-cols-3 border-b border-[var(--border-subtle)]"
         style={{ backgroundColor: 'var(--bg-elevated)' }}
       >
         <button
           onClick={() => onSubTabChange('bot')}
-          className={`flex items-center justify-center gap-1.5 py-3 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
+          className={`flex items-center justify-center gap-1 py-3 text-[11px] font-bold border-b-2 transition-colors cursor-pointer ${
             subTab === 'bot'
               ? 'border-[var(--accent-green)] text-[var(--text-primary)] bg-[var(--bg-panel)]'
               : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
           }`}
         >
           <Bot className="w-3.5 h-3.5" />
-          Lawan Bot + Coach
+          Lawan Bot
         </button>
         <button
           onClick={() => onSubTabChange('lessons')}
-          className={`flex items-center justify-center gap-1.5 py-3 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
+          className={`flex items-center justify-center gap-1 py-3 text-[11px] font-bold border-b-2 transition-colors cursor-pointer ${
             subTab === 'lessons'
               ? 'border-[var(--accent-green)] text-[var(--text-primary)] bg-[var(--bg-panel)]'
               : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
           }`}
         >
           <GraduationCap className="w-3.5 h-3.5" />
-          Belajar dari Nol ({completedCount}/{PRACTICE_LESSONS.length})
+          Misi ({completedCount}/{PRACTICE_LESSONS.length})
+        </button>
+        <button
+          onClick={() => onSubTabChange('blunders')}
+          className={`flex items-center justify-center gap-1 py-3 text-[11px] font-bold border-b-2 transition-colors cursor-pointer ${
+            subTab === 'blunders'
+              ? 'border-[var(--accent-green)] text-[var(--text-primary)] bg-[var(--bg-panel)]'
+              : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+          }`}
+        >
+          <Flame className="w-3.5 h-3.5" />
+          Blunder ({blunderBank.length})
         </button>
       </div>
 
@@ -466,6 +498,123 @@ export const PracticePanel: React.FC<PracticePanelProps> = ({
                 })}
               </div>
             </div>
+          </>
+        )}
+
+        {subTab === 'blunders' && (
+          <>
+            {blunderBank.length === 0 ? (
+              <div className="chess-elevated p-5 text-center space-y-2">
+                <Flame className="w-7 h-7 mx-auto text-[var(--accent-green)] opacity-80" />
+                <div className="text-sm font-extrabold text-[var(--text-primary)]">
+                  Bank Blunder Masih Kosong
+                </div>
+                <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+                  Jalankan <strong>Full Review</strong> pada game Chess.com / Lichess kamu di tab Analisis. Semua <strong>Blunder (??)</strong> &amp; <strong>Miss (×)</strong> otomatis ditabung di sini untuk dilatih ulang ala Woodpecker!
+                </p>
+              </div>
+            ) : (
+              <>
+                {activeBlunder && (
+                  <div className="chess-elevated p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-mono-chess font-bold px-2 py-0.5 rounded bg-[var(--bg-canvas)] text-[oklch(0.75_0.19_25)]">
+                        {activeBlunder.category === 'blunder' ? 'Blunder (??)' : 'Miss (×)'} •{' '}
+                        {activeBlunder.color === 'w' ? 'Putih' : 'Hitam'} Jalan
+                      </span>
+                      <span className="text-[var(--text-muted)] truncate max-w-[160px]">
+                        {activeBlunder.gameLabel}
+                      </span>
+                    </div>
+
+                    <div className="p-2.5 rounded-[7px] bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-xs font-bold text-[var(--accent-green)]">
+                      Di game asli kamu main {activeBlunder.playedSan}. Temukan langkah terbaiknya!
+                    </div>
+
+                    {blunderShowHint && blunderStatus !== 'solved' && (
+                      <div className="p-2.5 rounded-[7px] bg-[oklch(0.28_0.06_88)] border border-[oklch(0.75_0.15_88)] text-xs text-[var(--text-primary)]">
+                        <strong>Petunjuk:</strong> Perhatikan bidak di petak{' '}
+                        <span className="font-mono-chess font-bold">
+                          {activeBlunder.bestMoveUci.slice(0, 2)}
+                        </span>
+                        !
+                      </div>
+                    )}
+
+                    {blunderStatus === 'wrong' && (
+                      <div className="p-2.5 rounded-[7px] bg-[oklch(0.28_0.08_25)] border border-[oklch(0.56_0.21_25)] text-xs text-[var(--text-primary)]">
+                        Belum tepat! Coba cari langkah lain atau klik Petunjuk.
+                      </div>
+                    )}
+
+                    {blunderStatus === 'solved' && (
+                      <div className="p-2.5 rounded-[7px] bg-[oklch(0.28_0.07_130)] border border-[var(--accent-green)] text-xs text-[var(--text-primary)] space-y-2">
+                        <div>
+                          <strong>Tepat! {activeBlunder.bestMoveSan}</strong> — {activeBlunder.comment}
+                        </div>
+                        <button
+                          onClick={onNextBlunder}
+                          className="chess-btn-primary w-full py-2 px-3 rounded-[7px] text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          Blunder Berikutnya
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        onClick={onToggleBlunderHint}
+                        disabled={blunderStatus === 'solved'}
+                        className="flex-1 chess-btn-secondary py-1.5 px-2.5 rounded-[7px] text-xs font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+                        style={{ color: 'oklch(0.83 0.15 88)' }}
+                      >
+                        <Lightbulb className="w-3.5 h-3.5" />
+                        {blunderShowHint ? 'Tutup Petunjuk' : 'Beri Petunjuk'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="chess-elevated overflow-hidden">
+                  <div className="px-3 py-2 border-b border-[var(--border-subtle)] text-xs font-bold text-[var(--text-secondary)]">
+                    Koleksi Bank Blunder ({blunderBank.length})
+                  </div>
+                  <div className="max-h-60 overflow-y-auto divide-y divide-[var(--border-subtle)]">
+                    {blunderBank.map((item) => {
+                      const active = activeBlunder?.id === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className={`px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                            active ? 'bg-[oklch(0.28_0.05_130)]' : 'hover:bg-[var(--bg-hover)]'
+                          }`}
+                        >
+                          <button
+                            onClick={() => onSelectBlunder(item)}
+                            className="flex-1 text-left min-w-0 cursor-pointer"
+                          >
+                            <div className="font-bold text-[var(--text-primary)] truncate">
+                              Hindari {item.playedSan} • {item.gameLabel}
+                            </div>
+                            <div className="text-[10px] text-[var(--text-muted)] font-mono-chess">
+                              Terpecahkan {item.solvedCount}×
+                            </div>
+                          </button>
+                          <button
+                            onClick={() => onDeleteBlunder(item.id)}
+                            className="p-1 rounded hover:bg-black/25 text-[var(--text-muted)] hover:text-[oklch(0.72_0.19_25)] cursor-pointer"
+                            title="Hapus dari Bank Blunder"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
           </>
         )}
       </div>

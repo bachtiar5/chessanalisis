@@ -43,6 +43,14 @@ import {
   type BotEloPreset,
 } from './services/botEngine';
 import { PRACTICE_LESSONS, type PracticeLesson } from './data/practiceLessons';
+import {
+  deleteBlunderItem,
+  loadBlunderBank,
+  markBlunderSolved,
+  saveBlundersFromReview,
+  type SavedBlunderItem,
+} from './services/blunderBank';
+import { downloadReviewCardPng } from './utils/reviewCardCanvas';
 import { lookupOpening } from './data/openings';
 import { soundManager } from './utils/sounds';
 import type { ParsedGameResult } from './services/importers';
@@ -57,7 +65,7 @@ import type {
 } from './types/chess';
 
 const DEFAULT_START_FEN = new Chess().fen();
-const APP_VERSION = 'v3.0.0';
+const APP_VERSION = 'v3.1.0';
 const LESSONS_STORAGE_KEY = 'checkreview_completed_lessons_v1';
 
 const INITIAL_PRACTICE_FEEDBACK: PracticeCoachFeedback = {
@@ -131,7 +139,13 @@ function getMaterialDiff(fen: string): { whiteAdvantage: number } {
 
 export function App() {
   const [appMode, setAppMode] = useState<'analyze' | 'practice' | 'scouting'>('analyze');
-  const [practiceSubTab, setPracticeSubTab] = useState<'bot' | 'lessons'>('bot');
+  const [practiceSubTab, setPracticeSubTab] = useState<'bot' | 'lessons' | 'blunders'>('bot');
+  const [blunderBank, setBlunderBank] = useState<SavedBlunderItem[]>(() => loadBlunderBank());
+  const [activeBlunder, setActiveBlunder] = useState<SavedBlunderItem | null>(
+    () => loadBlunderBank()[0] ?? null
+  );
+  const [blunderStatus, setBlunderStatus] = useState<'playing' | 'wrong' | 'solved'>('playing');
+  const [blunderShowHint, setBlunderShowHint] = useState(false);
   const [pvPreview, setPvPreview] = useState<{
     fens: string[];
     moves: Array<{ from: string; to: string; san: string }>;
@@ -301,9 +315,37 @@ export function App() {
     soundManager.enabled = soundEnabled;
   }, [soundEnabled]);
 
+  // Board Win/Loss/Draw Celebration Overlay (triggers on final move of finished games or checkmate)
+  const boardGameResult = useMemo((): { winner: 'w' | 'b' | 'draw'; label: string } | null => {
+    if (pvPreview || retryState) return null;
+    if (appMode === 'practice' && practiceSubTab !== 'bot') return null;
+
+    const c = new Chess(currentFen);
+    if (c.isCheckmate()) {
+      const winner: 'w' | 'b' = c.turn() === 'w' ? 'b' : 'w';
+      const wName = winner === 'w' ? meta.whiteName : meta.blackName;
+      return { winner, label: `${wName} Menang • Skakmat` };
+    }
+    if (c.isStalemate() || c.isDraw()) {
+      return { winner: 'draw', label: 'Permainan Seri (Remis)' };
+    }
+    if (moves.length > 0 && currentPly === moves.length && meta.result !== '*') {
+      if (meta.result === '1-0') {
+        return { winner: 'w', label: meta.termination || `${meta.whiteName} Menang (1-0)` };
+      }
+      if (meta.result === '0-1') {
+        return { winner: 'b', label: meta.termination || `${meta.blackName} Menang (0-1)` };
+      }
+      if (meta.result === '1/2-1/2' || meta.result === '½-½') {
+        return { winner: 'draw', label: meta.termination || 'Seri (½-½)' };
+      }
+    }
+    return null;
+  }, [pvPreview, retryState, appMode, practiceSubTab, currentFen, moves.length, currentPly, meta]);
+
   // Run live Stockfish 19 evaluation whenever the displayed position changes
   useEffect(() => {
-    if (isReviewing || botThinking || (appMode === 'practice' && practiceSubTab === 'lessons')) return;
+    if (isReviewing || botThinking || (appMode === 'practice' && practiceSubTab !== 'bot')) return;
     let cancelled = false;
 
     // Instantly hydrate arrows from review cache or Stockfish cache so arrows never flicker or disappear
@@ -554,6 +596,13 @@ export function App() {
         reviewEvalsRef.current = result.evalsByPly;
         setReviewedMoves(result.reviewedMoves);
         setReviewSummary(result.summary);
+        // Auto-save Blunders & Misses into personal Woodpecker Blunder Bank
+        const updatedBank = saveBlundersFromReview(
+          result.reviewedMoves,
+          `${meta.whiteName} vs ${meta.blackName}`
+        );
+        setBlunderBank(updatedBank);
+        if (!activeBlunder && updatedBank.length > 0) setActiveBlunder(updatedBank[0]);
         setMeta((prev) => ({
           ...prev,
           opening: prev.opening || result.summary.openingName,
@@ -705,6 +754,36 @@ export function App() {
     });
   }, []);
 
+  const loadBlunderDrill = useCallback((item: SavedBlunderItem | null) => {
+    reviewAbortRef.current?.abort();
+    stockfishService.stop();
+    setIsReviewing(false);
+    setIsAutoPlaying(false);
+    setRetryState(null);
+    setBotThinking(false);
+    setHintStage(0);
+    setActiveBlunder(item);
+    setBlunderStatus('playing');
+    setBlunderShowHint(false);
+    setMoves([]);
+    setCurrentPly(0);
+    setReviewedMoves([]);
+    setReviewSummary(null);
+    reviewEvalsRef.current = [];
+    if (item) {
+      setStartFen(item.fenBefore);
+      setOrientation(item.color);
+      setMeta({
+        whiteName: item.color === 'w' ? 'Kamu (Drill)' : 'Lawan',
+        blackName: item.color === 'b' ? 'Kamu (Drill)' : 'Lawan',
+        result: '*',
+        source: 'fen',
+      });
+    } else {
+      setStartFen(DEFAULT_START_FEN);
+    }
+  }, []);
+
   const handleSwitchAppMode = (mode: 'analyze' | 'practice' | 'scouting') => {
     if (mode === appMode) return;
     setPvPreview(null);
@@ -712,8 +791,10 @@ export function App() {
     if (mode === 'practice') {
       if (practiceSubTab === 'bot') {
         startNewBotGame(botElo, playerColor);
-      } else {
+      } else if (practiceSubTab === 'lessons') {
         loadPracticeLesson(activeLesson);
+      } else {
+        loadBlunderDrill(activeBlunder || blunderBank[0] || null);
       }
     }
   };
@@ -753,12 +834,16 @@ export function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleSwitchPracticeSubTab = (sub: 'bot' | 'lessons') => {
+  const handleSwitchPracticeSubTab = (sub: 'bot' | 'lessons' | 'blunders') => {
     setPracticeSubTab(sub);
     if (sub === 'bot') {
       startNewBotGame(botElo, playerColor);
-    } else {
+    } else if (sub === 'lessons') {
       loadPracticeLesson(activeLesson);
+    } else {
+      const bank = loadBlunderBank();
+      setBlunderBank(bank);
+      loadBlunderDrill(activeBlunder || bank[0] || null);
     }
   };
 
@@ -807,6 +892,35 @@ export function App() {
     try {
       const res = chess.move({ from, to, promotion: promotion || 'q' });
       if (!res) return false;
+
+      // Blunder Bank (Woodpecker) Drill Mode
+      if (appMode === 'practice' && practiceSubTab === 'blunders') {
+        if (!activeBlunder || blunderStatus === 'solved') return false;
+        const playedUci = `${res.from}${res.to}${res.promotion || ''}`;
+        if (playedUci === activeBlunder.bestMoveUci) {
+          soundManager.playBrilliant();
+          const newEntry: StoredMove = {
+            from: res.from,
+            to: res.to,
+            promotion: res.promotion,
+            san: res.san,
+            uci: playedUci,
+            color: res.color,
+            fenBefore: currentFen,
+            fenAfter: chess.fen(),
+          };
+          setMoves([newEntry]);
+          setCurrentPly(1);
+          setBlunderStatus('solved');
+          setBlunderShowHint(false);
+          setBlunderBank(markBlunderSolved(activeBlunder.id));
+          return true;
+        } else {
+          soundManager.playBlunder();
+          setBlunderStatus('wrong');
+          return false;
+        }
+      }
 
       // Interactive Beginner Lesson Mode
       if (appMode === 'practice' && practiceSubTab === 'lessons') {
@@ -1289,11 +1403,16 @@ export function App() {
                         ? lessonShowHint && lessonStatus !== 'solved'
                           ? activeLesson.hintPieceSquare
                           : null
+                        : practiceSubTab === 'blunders'
+                        ? blunderShowHint && blunderStatus !== 'solved' && activeBlunder
+                          ? activeBlunder.bestMoveUci.slice(0, 2)
+                          : null
                         : hintStage === 1 && activeEngineLines[0]
                         ? activeEngineLines[0].bestMoveUci.slice(0, 2)
                         : null
                       : null
                   }
+                  gameResult={boardGameResult}
                   interactive={!isReviewing && !botThinking}
                   onMove={handleManualMove}
                 />
@@ -1495,6 +1614,27 @@ export function App() {
               const next = PRACTICE_LESSONS[(idx + 1) % PRACTICE_LESSONS.length];
               loadPracticeLesson(next);
             }}
+            blunderBank={blunderBank}
+            activeBlunder={activeBlunder}
+            blunderStatus={blunderStatus}
+            blunderShowHint={blunderShowHint}
+            onSelectBlunder={loadBlunderDrill}
+            onToggleBlunderHint={() => setBlunderShowHint((v) => !v)}
+            onNextBlunder={() => {
+              if (blunderBank.length === 0) return;
+              const idx = activeBlunder
+                ? blunderBank.findIndex((b) => b.id === activeBlunder.id)
+                : -1;
+              const next = blunderBank[(idx + 1) % blunderBank.length];
+              loadBlunderDrill(next);
+            }}
+            onDeleteBlunder={(id) => {
+              const nextBank = deleteBlunderItem(id);
+              setBlunderBank(nextBank);
+              if (activeBlunder?.id === id) {
+                loadBlunderDrill(nextBank[0] ?? null);
+              }
+            }}
           />
         ) : (
           <ReviewPanel
@@ -1547,6 +1687,9 @@ export function App() {
             onCopyPgn={handleCopyPgn}
             onCopyFen={handleCopyFen}
             onDownloadAnnotatedPgn={handleDownloadAnnotatedPgn}
+            onDownloadReviewCard={() => {
+              if (reviewSummary) downloadReviewCardPng(meta, reviewSummary, reviewedMoves);
+            }}
           />
         )}
       </main>

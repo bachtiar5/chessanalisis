@@ -12,6 +12,7 @@ import {
   Cpu,
   Download,
   Eye,
+  ImageDown,
   Pause,
   Play,
   RotateCcw,
@@ -74,6 +75,7 @@ interface ReviewPanelProps {
   onCopyPgn: () => void;
   onCopyFen: () => void;
   onDownloadAnnotatedPgn: () => void;
+  onDownloadReviewCard: () => void;
 }
 
 const CoachAvatar: React.FC<{ moodColor?: string }> = ({ moodColor = 'oklch(0.69 0.165 130)' }) => (
@@ -134,6 +136,7 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
   onCopyPgn,
   onCopyFen,
   onDownloadAnnotatedPgn,
+  onDownloadReviewCard,
 }) => {
   const [activeTab, setActiveTab] = useState<'review' | 'analysis' | 'explorer' | 'fairplay'>('review');
   const [fairPlayTarget, setFairPlayTarget] = useState<PieceColor>('b');
@@ -551,42 +554,78 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
               </div>
             )}
 
-            {/* Accuracy Scorecards */}
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="chess-elevated p-3 text-center">
-                <div className="text-[11px] font-semibold text-[var(--text-muted)] truncate">
-                  {meta.whiteName}
-                </div>
-                <div
-                  className="mt-1.5 inline-block px-3.5 py-1 rounded-[7px] font-mono-chess text-lg font-extrabold bg-[oklch(0.95_0.004_85)] text-[oklch(0.18_0.005_85)]"
-                  style={{ boxShadow: '0 2px 0 oklch(0.75 0.005 85)' }}
-                >
-                  {summary && reviewedMoves.length > 0 ? `${summary.whiteAccuracy.toFixed(1)}%` : '—'}
-                </div>
-                <div className="mt-1.5 text-[11px] text-[var(--text-muted)] font-mono-chess">
-                  {meta.whiteElo ? `${meta.whiteElo} → ` : 'Est. '}
-                  <strong className="text-[var(--text-secondary)]">{summary?.whiteEstElo || '—'}</strong>
-                  {summary && reviewedMoves.length > 0 ? ` • ACPL ${summary.whiteAcpl}` : ''}
-                </div>
-              </div>
+            {/* Accuracy Scorecards + Chessigma-style Elo Overperformance Badges */}
+            {(() => {
+              const wReal = meta.whiteElo ? parseInt(meta.whiteElo, 10) : NaN;
+              const bReal = meta.blackElo ? parseInt(meta.blackElo, 10) : NaN;
+              const wDelta =
+                summary?.whiteEstElo && Number.isFinite(wReal)
+                  ? summary.whiteEstElo - wReal
+                  : 0;
+              const bDelta =
+                summary?.blackEstElo && Number.isFinite(bReal)
+                  ? summary.blackEstElo - bReal
+                  : 0;
+              return (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="chess-elevated p-3 text-center relative">
+                    {wDelta >= 250 && reviewedMoves.length > 0 && (
+                      <span
+                        className="absolute -top-2 right-2 px-1.5 py-0.5 rounded-full font-mono-chess text-[9px] font-extrabold"
+                        style={{
+                          backgroundColor: wDelta >= 450 ? 'oklch(0.68 0.14 190)' : 'var(--accent-green)',
+                          color: 'oklch(0.14 0.02 130)',
+                        }}
+                      >
+                        +{Math.round(wDelta / 50) * 50} ELO!
+                      </span>
+                    )}
+                    <div className="text-[11px] font-semibold text-[var(--text-muted)] truncate">
+                      {meta.whiteName}
+                    </div>
+                    <div
+                      className="mt-1.5 inline-block px-3.5 py-1 rounded-[7px] font-mono-chess text-lg font-extrabold bg-[oklch(0.95_0.004_85)] text-[oklch(0.18_0.005_85)]"
+                      style={{ boxShadow: '0 2px 0 oklch(0.75 0.005 85)' }}
+                    >
+                      {summary && reviewedMoves.length > 0 ? `${summary.whiteAccuracy.toFixed(1)}%` : '—'}
+                    </div>
+                    <div className="mt-1.5 text-[11px] text-[var(--text-muted)] font-mono-chess">
+                      {meta.whiteElo ? `${meta.whiteElo} → ` : 'Est. '}
+                      <strong className="text-[var(--text-secondary)]">{summary?.whiteEstElo || '—'}</strong>
+                      {summary && reviewedMoves.length > 0 ? ` • ACPL ${summary.whiteAcpl}` : ''}
+                    </div>
+                  </div>
 
-              <div className="chess-elevated p-3 text-center">
-                <div className="text-[11px] font-semibold text-[var(--text-muted)] truncate">
-                  {meta.blackName}
+                  <div className="chess-elevated p-3 text-center relative">
+                    {bDelta >= 250 && reviewedMoves.length > 0 && (
+                      <span
+                        className="absolute -top-2 right-2 px-1.5 py-0.5 rounded-full font-mono-chess text-[9px] font-extrabold"
+                        style={{
+                          backgroundColor: bDelta >= 450 ? 'oklch(0.68 0.14 190)' : 'var(--accent-green)',
+                          color: 'oklch(0.14 0.02 130)',
+                        }}
+                      >
+                        +{Math.round(bDelta / 50) * 50} ELO!
+                      </span>
+                    )}
+                    <div className="text-[11px] font-semibold text-[var(--text-muted)] truncate">
+                      {meta.blackName}
+                    </div>
+                    <div
+                      className="mt-1.5 inline-block px-3.5 py-1 rounded-[7px] font-mono-chess text-lg font-extrabold bg-[oklch(0.17_0.005_85)] text-[oklch(0.95_0.004_85)] border border-[var(--border-strong)]"
+                      style={{ boxShadow: '0 2px 0 oklch(0.10 0.005 85)' }}
+                    >
+                      {summary && reviewedMoves.length > 0 ? `${summary.blackAccuracy.toFixed(1)}%` : '—'}
+                    </div>
+                    <div className="mt-1.5 text-[11px] text-[var(--text-muted)] font-mono-chess">
+                      {meta.blackElo ? `${meta.blackElo} → ` : 'Est. '}
+                      <strong className="text-[var(--text-secondary)]">{summary?.blackEstElo || '—'}</strong>
+                      {summary && reviewedMoves.length > 0 ? ` • ACPL ${summary.blackAcpl}` : ''}
+                    </div>
+                  </div>
                 </div>
-                <div
-                  className="mt-1.5 inline-block px-3.5 py-1 rounded-[7px] font-mono-chess text-lg font-extrabold bg-[oklch(0.17_0.005_85)] text-[oklch(0.95_0.004_85)] border border-[var(--border-strong)]"
-                  style={{ boxShadow: '0 2px 0 oklch(0.10 0.005 85)' }}
-                >
-                  {summary && reviewedMoves.length > 0 ? `${summary.blackAccuracy.toFixed(1)}%` : '—'}
-                </div>
-                <div className="mt-1.5 text-[11px] text-[var(--text-muted)] font-mono-chess">
-                  {meta.blackElo ? `${meta.blackElo} → ` : 'Est. '}
-                  <strong className="text-[var(--text-secondary)]">{summary?.blackEstElo || '—'}</strong>
-                  {summary && reviewedMoves.length > 0 ? ` • ACPL ${summary.blackAcpl}` : ''}
-                </div>
-              </div>
-            </div>
+              );
+            })()}
             {summary && reviewedMoves.length > 0 && (
               <div className="text-[10px] text-center text-[var(--text-muted)] font-mono-chess -mt-1.5">
                 Lichess Volatility+Harmonic Accuracy •{' '}
@@ -625,15 +664,24 @@ export const ReviewPanel: React.FC<ReviewPanelProps> = ({
               onSelectPly={onSelectPly}
             />
 
-            {/* Export Annotated PGN */}
+            {/* Export Annotated PGN + Shareable PNG Card */}
             {reviewedMoves.length > 0 && !isReviewing && (
-              <button
-                onClick={onDownloadAnnotatedPgn}
-                className="w-full py-2 px-3 rounded-[8px] text-xs font-bold chess-btn-secondary flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5 text-[var(--accent-green)]" />
-                Download PGN Beranotasi (Komentar Coach)
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  onClick={onDownloadReviewCard}
+                  className="py-2 px-2.5 rounded-[8px] text-xs font-bold chess-btn-secondary flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <ImageDown className="w-3.5 h-3.5 text-[var(--accent-green)]" />
+                  Kartu PNG
+                </button>
+                <button
+                  onClick={onDownloadAnnotatedPgn}
+                  className="py-2 px-2.5 rounded-[8px] text-xs font-bold chess-btn-secondary flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[var(--accent-green)]" />
+                  PGN Coach
+                </button>
+              </div>
             )}
 
             {/* 10 Classification Breakdown with Crisp SVG Badges */}

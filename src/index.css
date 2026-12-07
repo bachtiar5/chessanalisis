@@ -250,6 +250,82 @@ p {
   }
 }
 
+/* Chessigma-inspired Brilliant sparkle, Blunder shake, and Victory confetti */
+.piece-blunder-shake {
+  animation: blunderShake 260ms var(--ease-expo);
+}
+
+@keyframes blunderShake {
+  0%, 100% { transform: translateX(0); }
+  22% { transform: translateX(-6%); }
+  45% { transform: translateX(5%); }
+  68% { transform: translateX(-3%); }
+  85% { transform: translateX(2%); }
+}
+
+.brilliant-spark {
+  animation: brilliantSpark 720ms var(--ease-expo) forwards;
+}
+
+@keyframes brilliantSpark {
+  0% {
+    transform: translate(-50%, -50%) scale(0.3) rotate(0deg);
+    opacity: 1;
+  }
+  60% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(calc(-50% + var(--sx, 0px)), calc(-50% + var(--sy, 0px))) scale(1.1) rotate(90deg);
+    opacity: 0;
+  }
+}
+
+.victory-confetti {
+  animation: confettiFall 1150ms var(--ease-expo) forwards;
+}
+
+@keyframes confettiFall {
+  0% {
+    transform: translate3d(0, -12px, 0) rotate(0deg) scale(0.6);
+    opacity: 1;
+  }
+  75% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(var(--cx, 0px), var(--cy, 90px), 0) rotate(var(--cr, 240deg)) scale(1);
+    opacity: 0;
+  }
+}
+
+.result-banner-pop {
+  animation: resultPop 320ms var(--ease-expo);
+}
+
+@keyframes resultPop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 8px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .piece-glide,
+  .move-badge-pop,
+  .badge-ring-pulse::after,
+  .piece-blunder-shake,
+  .brilliant-spark,
+  .victory-confetti,
+  .result-banner-pop {
+    animation: none !important;
+  }
+}
+
 /* Coach speech bubble entrance */
 .coach-enter {
   animation: coachEnter 220ms var(--ease-expo);

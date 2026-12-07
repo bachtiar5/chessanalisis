@@ -14,6 +14,7 @@ interface ChessBoardProps {
   showAltArrow: boolean;
   threatenedSquares?: string[];
   hintSquare?: string | null;
+  gameResult?: { winner: 'w' | 'b' | 'draw'; label: string } | null;
   interactive: boolean;
   onMove: (from: string, to: string, promotion?: string) => boolean;
 }
@@ -50,6 +51,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   showAltArrow,
   threatenedSquares = [],
   hintSquare = null,
+  gameResult = null,
   interactive,
   onMove,
 }) => {
@@ -191,32 +193,96 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     setRightDragFrom(null);
   };
 
-  const renderCustomArrow = (fromSq: string, toSq: string, color: string, idx: number) => {
+  // Build Chessigma / Chess.com-style sleek tapered polygon arrow (including L-shaped Knight arrows!)
+  const buildStyledArrow = (
+    key: string,
+    fromSq: string,
+    toSq: string,
+    color: string,
+    shaftW: number,
+    headW: number,
+    headL: number,
+    opacity: number
+  ) => {
     const p1 = getSvgCenter(fromSq, orientation);
     const p2 = getSvgCenter(toSq, orientation);
     const dx = p2.x - p1.x;
     const dy = p2.y - p1.y;
+    const absDx = Math.abs(dx);
+    const absDy = Math.abs(dy);
+    const isKnightJump =
+      (Math.round(absDx) === 100 && Math.round(absDy) === 200) ||
+      (Math.round(absDx) === 200 && Math.round(absDy) === 100);
+
+    if (isKnightJump) {
+      // L-shaped knight arrow: go along the longer leg first, then turn 90 deg into target
+      const corner =
+        absDx > absDy ? { x: p2.x, y: p1.y } : { x: p1.x, y: p2.y };
+      const leg2Dx = p2.x - corner.x;
+      const leg2Dy = p2.y - corner.y;
+      const leg2Len = Math.hypot(leg2Dx, leg2Dy) || 1;
+      const ux = leg2Dx / leg2Len;
+      const uy = leg2Dy / leg2Len;
+      const tipX = p2.x - ux * 10;
+      const tipY = p2.y - uy * 10;
+      const baseX = tipX - ux * headL;
+      const baseY = tipY - uy * headL;
+      const px = -uy;
+      const py = ux;
+
+      const headPoints = `${tipX},${tipY} ${baseX + px * (headW / 2)},${baseY + py * (headW / 2)} ${baseX - px * (headW / 2)},${baseY - py * (headW / 2)}`;
+
+      return (
+        <g key={key} opacity={opacity} style={{ filter: 'drop-shadow(0 3px 4px oklch(0.08 0.01 85 / 0.45))' }}>
+          <polyline
+            points={`${p1.x},${p1.y} ${corner.x},${corner.y} ${baseX},${baseY}`}
+            fill="none"
+            stroke={color}
+            strokeWidth={shaftW}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <polygon points={headPoints} fill={color} />
+        </g>
+      );
+    }
+
     const len = Math.hypot(dx, dy);
-    if (len === 0) return null;
-    const startX = p1.x + (dx / len) * 14;
-    const startY = p1.y + (dy / len) * 14;
-    const endX = p2.x - (dx / len) * 28;
-    const endY = p2.y - (dy / len) * 28;
+    if (len < 10) return null;
+    const ux = dx / len;
+    const uy = dy / len;
+    const px = -uy;
+    const py = ux;
+
+    const startX = p1.x + ux * 16;
+    const startY = p1.y + uy * 16;
+    const tipX = p2.x - ux * 8;
+    const tipY = p2.y - uy * 8;
+    const neckX = tipX - ux * headL;
+    const neckY = tipY - uy * headL;
+
+    const hw = shaftW / 2;
+    const ahw = headW / 2;
+
+    const pts = [
+      `${startX + px * hw},${startY + py * hw}`,
+      `${neckX + px * hw},${neckY + py * hw}`,
+      `${neckX + px * ahw},${neckY + py * ahw}`,
+      `${tipX},${tipY}`,
+      `${neckX - px * ahw},${neckY - py * ahw}`,
+      `${neckX - px * hw},${neckY - py * hw}`,
+      `${startX - px * hw},${startY - py * hw}`,
+    ].join(' ');
+
     return (
-      <line
-        key={`user-${idx}-${fromSq}-${toSq}`}
-        x1={startX}
-        y1={startY}
-        x2={endX}
-        y2={endY}
-        stroke={color}
-        strokeWidth={14}
-        strokeLinecap="round"
-        opacity={0.85}
-        markerEnd="url(#user-arrow)"
-      />
+      <g key={key} opacity={opacity} style={{ filter: 'drop-shadow(0 3px 4px oklch(0.08 0.01 85 / 0.45))' }}>
+        <polygon points={pts} fill={color} stroke="oklch(0.14 0.01 85 / 0.45)" strokeWidth={1.6} strokeLinejoin="round" />
+      </g>
     );
   };
+
+  const renderCustomArrow = (fromSq: string, toSq: string, color: string, idx: number) =>
+    buildStyledArrow(`user-${idx}-${fromSq}-${toSq}`, fromSq, toSq, color, 14, 34, 32, 0.85);
 
   const renderArrow = (
     uci: string,
@@ -235,32 +301,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       .some((m) => m.to === toSq);
     if (!isLegal) return null;
 
-    const p1 = getSvgCenter(fromSq, orientation);
-    const p2 = getSvgCenter(toSq, orientation);
-    const dx = p2.x - p1.x;
-    const dy = p2.y - p1.y;
-    const len = Math.hypot(dx, dy);
-    if (len === 0) return null;
-
-    const startX = p1.x + (dx / len) * 14;
-    const startY = p1.y + (dy / len) * 14;
-    const endX = p2.x - (dx / len) * 28;
-    const endY = p2.y - (dy / len) * 28;
-
-    return (
-      <line
-        key={`${markerId}-${orientation}`}
-        x1={startX}
-        y1={startY}
-        x2={endX}
-        y2={endY}
-        stroke={color}
-        strokeWidth={width}
-        strokeLinecap="round"
-        opacity={opacity}
-        markerEnd={`url(#${markerId})`}
-      />
-    );
+    const headW = width >= 14 ? 38 : 30;
+    const headL = width >= 14 ? 34 : 28;
+    return buildStyledArrow(`${markerId}-${orientation}`, fromSq, toSq, color, width, headW, headL, opacity);
   };
 
   const squares: React.ReactNode[] = [];
@@ -377,7 +420,11 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               draggable={interactive && piece.color === turn}
               onDragStart={(e) => handleDragStart(e, sqName)}
               className={`w-[88%] h-[88%] z-10 pointer-events-auto piece-drop-shadow ${
-                isMovedDestination ? 'piece-glide' : ''
+                isMovedDestination
+                  ? lastMoveCategory === 'blunder'
+                    ? 'piece-blunder-shake'
+                    : 'piece-glide'
+                  : ''
               }`}
               style={
                 isMovedDestination && slideOffset
@@ -389,6 +436,68 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               }
               dangerouslySetInnerHTML={{ __html: PIECE_SVGS[piece.color + piece.type] }}
             />
+          )}
+
+          {/* Brilliant (!!) Sparkle Burst FX on Destination Square */}
+          {badgeCat && lastMoveCategory === 'brilliant' && (
+            <div
+              key={`spark-${sqName}-${lastMove?.ply ?? 0}`}
+              className="absolute inset-0 pointer-events-none z-20 overflow-visible"
+            >
+              {[
+                { sx: '-26px', sy: '-24px' },
+                { sx: '28px', sy: '-22px' },
+                { sx: '-24px', sy: '26px' },
+                { sx: '26px', sy: '24px' },
+                { sx: '0px', sy: '-32px' },
+                { sx: '32px', sy: '2px' },
+              ].map((sp, i) => (
+                <span
+                  key={i}
+                  className="brilliant-spark absolute left-1/2 top-1/2 w-2.5 h-2.5"
+                  style={
+                    {
+                      '--sx': sp.sx,
+                      '--sy': sp.sy,
+                      color: 'oklch(0.78 0.15 190)',
+                    } as React.CSSProperties
+                  }
+                >
+                  <svg viewBox="0 0 16 16" className="w-full h-full fill-current">
+                    <path d="M8 0l2.1 5.9L16 8l-5.9 2.1L8 16l-2.1-5.9L0 8l5.9-2.1z" />
+                  </svg>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* King Win / Loss / Draw Crown Badge on Game End */}
+          {gameResult && piece?.type === 'k' && (
+            <div
+              key={`king-res-${sqName}-${gameResult.winner}`}
+              className="move-badge-pop absolute -top-1.5 -left-1.5 w-6 h-6 sm:w-7 sm:h-7 rounded-full flex items-center justify-center z-30 pointer-events-none font-extrabold text-[11px]"
+              style={{
+                backgroundColor:
+                  gameResult.winner === 'draw'
+                    ? 'oklch(0.55 0.01 85)'
+                    : gameResult.winner === piece.color
+                    ? 'oklch(0.76 0.16 85)'
+                    : 'oklch(0.54 0.21 25)',
+                color:
+                  gameResult.winner === piece.color
+                    ? 'oklch(0.16 0.02 85)'
+                    : 'oklch(0.98 0.005 85)',
+                border: '2px solid var(--bg-canvas)',
+                boxShadow: '0 2px 6px oklch(0.08 0.005 85 / 0.55)',
+              }}
+              title={gameResult.label}
+            >
+              {gameResult.winner === 'draw'
+                ? '½'
+                : gameResult.winner === piece.color
+                ? '♛'
+                : '✕'}
+            </div>
           )}
 
           {badgeCat && (
@@ -469,6 +578,60 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             renderArrow(engineLines[0].bestMoveUci, 'oklch(0.69 0.165 130)', 'sf-best', 15, 0.90)}
           {userArrows.map((a, idx) => renderCustomArrow(a.from, a.to, a.color, idx))}
         </svg>
+
+        {/* Victory Confetti Burst + Floating Result Pill on Game End */}
+        {gameResult && (
+          <>
+            {gameResult.winner !== 'draw' && (
+              <div
+                key={`confetti-${fen}`}
+                className="absolute inset-0 pointer-events-none z-30 overflow-hidden"
+              >
+                {[
+                  { left: '14%', cx: '-18px', cy: '140px', cr: '220deg', c: 'oklch(0.69 0.165 130)' },
+                  { left: '26%', cx: '22px', cy: '170px', cr: '-190deg', c: 'oklch(0.81 0.16 88)' },
+                  { left: '38%', cx: '-12px', cy: '130px', cr: '260deg', c: 'oklch(0.68 0.14 190)' },
+                  { left: '50%', cx: '16px', cy: '185px', cr: '310deg', c: 'oklch(0.95 0.01 85)' },
+                  { left: '62%', cx: '-24px', cy: '150px', cr: '-240deg', c: 'oklch(0.69 0.165 130)' },
+                  { left: '74%', cx: '20px', cy: '165px', cr: '200deg', c: 'oklch(0.81 0.16 88)' },
+                  { left: '86%', cx: '-14px', cy: '145px', cr: '-280deg', c: 'oklch(0.68 0.14 190)' },
+                ].map((cf, i) => (
+                  <span
+                    key={i}
+                    className="victory-confetti absolute top-2 w-2.5 h-1.5 rounded-[2px]"
+                    style={
+                      {
+                        left: cf.left,
+                        backgroundColor: cf.c,
+                        '--cx': cf.cx,
+                        '--cy': cf.cy,
+                        '--cr': cf.cr,
+                      } as React.CSSProperties
+                    }
+                  />
+                ))}
+              </div>
+            )}
+            <div
+              className="result-banner-pop absolute bottom-3 left-1/2 z-30 pointer-events-none px-3.5 py-1.5 rounded-full text-xs font-extrabold tracking-tight flex items-center gap-2 whitespace-nowrap border"
+              style={{
+                transform: 'translateX(-50%)',
+                backgroundColor: 'oklch(0.18 0.008 85 / 0.92)',
+                borderColor:
+                  gameResult.winner === 'draw'
+                    ? 'var(--border-strong)'
+                    : 'var(--accent-green)',
+                color: 'var(--text-primary)',
+                boxShadow: '0 8px 22px oklch(0.05 0.005 85 / 0.65)',
+              }}
+            >
+              <span>
+                {gameResult.winner === 'draw' ? '🤝' : '👑'}
+              </span>
+              <span>{gameResult.label}</span>
+            </div>
+          </>
+        )}
 
         {/* Promotion Picker Overlay */}
         {pendingPromo && (
